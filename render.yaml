@@ -1,0 +1,14 @@
+# Configuração do Render (plano gratuito). Os dados ficam no Turso.
+services:
+  - type: web
+    name: callapp
+    runtime: docker
+    plan: free
+    region: virginia
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /
+    envVars:
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false
