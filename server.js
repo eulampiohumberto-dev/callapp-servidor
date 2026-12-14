@@ -18,12 +18,16 @@ const { WebSocketServer } = require('ws');
 
 const PORT = Number(process.env.PORT) || 8080;
 const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'callapp.db');
-const REMOTE = !!process.env.TURSO_DATABASE_URL;
+// limpa espaços, aspas e quebras de linha que às vezes vêm junto ao colar
+const clean = (v) => String(v || '').replace(/\s+/g, '').replace(/^["']|["']$/g, '');
+const TURSO_URL = clean(process.env.TURSO_DATABASE_URL).replace(/^libsql:\/\//, 'https://');
+const TURSO_TOKEN = clean(process.env.TURSO_AUTH_TOKEN);
+const REMOTE = !!TURSO_URL;
 const LOG = process.env.CALLAPP_LOG ? (...a) => console.log('[srv]', ...a) : () => {};
 
 // ------------------------------------------------------------------ banco de dados
 const db = createClient(REMOTE
-  ? { url: process.env.TURSO_DATABASE_URL, authToken: process.env.TURSO_AUTH_TOKEN }
+  ? { url: TURSO_URL, authToken: TURSO_TOKEN }
   : { url: 'file:' + DB_PATH.replace(/\\/g, '/') });
 
 const SCHEMA = `
@@ -466,4 +470,14 @@ setInterval(() => {
   if (!REMOTE && process.env.RENDER) console.error('ATENÇÃO: TURSO_DATABASE_URL não configurada. Os dados serão PERDIDOS quando o Render reiniciar!');
   await db.executeMultiple(SCHEMA);
   server.listen(PORT, () => console.log(`Servidor do CallApp na porta ${PORT} (banco: ${REMOTE ? 'Turso' : DB_PATH})`));
-})().catch((e) => { console.error('Falha ao abrir o banco de dados:', e.message); process.exit(1); });
+})().catch((e) => {
+  console.error('Falha ao abrir o banco de dados:', e.message);
+  if (REMOTE) {
+    // ajuda a achar erro de cópia sem mostrar o token
+    const parts = TURSO_TOKEN.split('.');
+    console.error(`  banco: ${TURSO_URL}`);
+    console.error(`  token: ${TURSO_TOKEN.length} caracteres, ${parts.length} partes, começa com "${TURSO_TOKEN.slice(0, 3)}"` +
+      (TURSO_TOKEN.startsWith('eyJ') && parts.length === 3 ? '' : '  <-- parece errado: o token começa com eyJ e tem 2 pontos'));
+  }
+  process.exit(1);
+});
