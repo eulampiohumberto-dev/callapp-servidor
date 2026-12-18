@@ -1,6 +1,6 @@
 {
   "name": "callapp-backend",
-  "version": "2.0.0",
+  "version": "2.3.0",
   "description": "Servidor central do CallApp: contas, servidores, canais, mensagens e sinalizacao de voz",
   "main": "server.js",
   "scripts": {
