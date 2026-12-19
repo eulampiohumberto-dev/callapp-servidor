@@ -776,6 +776,8 @@ function rpgCheck(t, conn, path, old, data) {
       if (!tokenMine(t, old, me)) deny();
       if (old.locked && (!data || data.x !== old.x || data.y !== old.y || !data.locked)) deny();
       if (data && (String(data.owner ?? '') !== String(old.owner ?? '') || !!data.hidden !== !!old.hidden)) deny();
+      // Bloco 2: o modo do nome no mapa ("nunca", "ao passar o mouse", "sempre") é só do mestre
+      if (data && (data.nomeModo ?? null) !== (old.nomeModo ?? null)) deny();
       // trocar a ficha ligada: só para nenhuma ou para uma ficha minha
       if (data && (data.sheetId ?? null) !== (old.sheetId ?? null) && data.sheetId && String(t.docs.get('sheets/' + data.sheetId)?.data?.owner) !== me) deny();
       return;
