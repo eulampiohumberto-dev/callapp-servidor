@@ -1,7 +1,7 @@
 {
-  "name": "callapp-backend",
+  "name": "otterquest-backend",
   "version": "2.3.0",
-  "description": "Servidor central do CallApp: contas, servidores, canais, mensagens e sinalizacao de voz",
+  "description": "Servidor central do OtterQuest: contas, servidores, canais, mensagens e sinalizacao de voz",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"

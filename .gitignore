@@ -1,0 +1,8 @@
+# Nunca subir dependências, senhas, bancos de dados nem logs
+node_modules/
+.env
+.env.*
+*.db
+*.sqlite
+*.sqlite-journal
+*.log

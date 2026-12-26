@@ -58,7 +58,7 @@ function zipRead(buf, maxTotal = 400 * 1024 * 1024) {
     const start = lo + 30 + buf.readUInt16LE(lo + 26) + buf.readUInt16LE(lo + 28);
     const body = buf.subarray(start, start + csize);
     const data = method === 0 ? Buffer.from(body) : method === 8 ? zlib.inflateRawSync(body, { maxOutputLength: Math.max(usize, 1) }) : null;
-    if (!data) throw new Error('O .zip usa uma compressão que o CallApp não conhece. Use o .zip que o próprio CallApp gerou.');
+    if (!data) throw new Error('O .zip usa uma compressão que o OtterQuest não conhece. Use o .zip que o próprio OtterQuest gerou.');
     if (crc32(data) !== crc) throw new Error('O .zip está danificado (conferência falhou em ' + name + ').');
     out[name] = data;
   }
@@ -90,7 +90,7 @@ function makeBackup({ db, q, now, rpgFlush, rpgEvict }) {
     for (const m of msgs) if (!users.has(m.user_id)) { const u = await q('SELECT username FROM users WHERE id = ?').get(m.user_id); if (u) users.set(m.user_id, u.username); }
     return {
       campanha: {
-        formato: FORMATO, app: 'CallApp',
+        formato: FORMATO, app: 'OtterQuest',
         guild: { id: g.id, name: g.name, owner_id: g.owner_id, color: g.color, description: g.description, icon: g.icon, settings: g.settings },
         users: Object.fromEntries(users), members,
         roles: await q('SELECT * FROM roles WHERE guild_id = ?').all(gid),
@@ -108,8 +108,8 @@ function makeBackup({ db, q, now, rpgFlush, rpgEvict }) {
 
   function toZip(s, when = new Date()) {
     const g = s.campanha.guild;
-    const leia = `Backup da campanha "${g.name}" feito pelo CallApp em ${when.toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' })}.\r\n\r\n` +
-      'Para restaurar: no CallApp, menu da campanha > Backup > Importar campanha (.zip).\r\n' +
+    const leia = `Backup da campanha "${g.name}" feito pelo OtterQuest em ${when.toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' })}.\r\n\r\n` +
+      'Para restaurar: no OtterQuest, menu da campanha > Backup > Importar campanha (.zip).\r\n' +
       'campanha.json: canais, cargos, mensagens e sussurros.  mesa.json: mapas, tokens, fichas e imagens da mesa.  arquivos.json: arquivos e fotos enviados no chat.\r\n';
     return zipWrite([
       { name: 'LEIA-ME.txt', data: leia },
@@ -122,10 +122,10 @@ function makeBackup({ db, q, now, rpgFlush, rpgEvict }) {
 
   function fromZip(buf) {
     const z = zipRead(buf);
-    if (!z['campanha.json']) throw new Error('Esse .zip não é um backup de campanha do CallApp.');
+    if (!z['campanha.json']) throw new Error('Esse .zip não é um backup de campanha do OtterQuest.');
     const campanha = parse(z['campanha.json'].toString('utf8'));
-    if (!campanha || campanha.app !== 'CallApp' || !campanha.guild) throw new Error('Esse .zip não é um backup de campanha do CallApp.');
-    if (campanha.formato > FORMATO) throw new Error('Esse backup é de uma versão mais nova do CallApp. Atualize o servidor primeiro.');
+    if (!campanha || !['OtterQuest', 'CallApp'].includes(campanha.app) || !campanha.guild) throw new Error('Esse .zip não é um backup de campanha do OtterQuest.');
+    if (campanha.formato > FORMATO) throw new Error('Esse backup é de uma versão mais nova do OtterQuest. Atualize o servidor primeiro.');
     return { campanha, mesa: parse(z['mesa.json']?.toString('utf8') || '[]') || [], arquivos: parse(z['arquivos.json']?.toString('utf8') || '[]') || [] };
   }
 
@@ -168,10 +168,11 @@ function makeBackup({ db, q, now, rpgFlush, rpgEvict }) {
     }
     // canal privado: os cargos que veem o canal viram os ids novos
     const allowOf = (c) => { try { const a = c.allow_roles ? JSON.parse(c.allow_roles).map((r) => roleMap.get(r)).filter(Boolean) : []; return a.length ? JSON.stringify(a) : null; } catch { return null; } };
-    for (const c of C.channels || []) chMap.set(c.id, await ins('INSERT INTO channels (guild_id, name, type, position, created, category, announce, media, archived, allow_roles, forum) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [gid, c.name, c.type, c.position, c.created, c.category ?? null, c.announce ?? null, c.media ?? null, c.archived ?? null, allowOf(c), c.forum ?? null]));
+    for (const c of C.channels || []) chMap.set(c.id, await ins('INSERT INTO channels (guild_id, name, type, position, created, category, announce, media, archived, allow_roles, forum, slowmode, space, tool_off, bastidores) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [gid, c.name, c.type, c.position, c.created, c.category ?? null, c.announce ?? null, c.media ?? null, c.archived ?? null, allowOf(c), c.forum ?? null, c.slowmode ?? null, c.space ?? null, c.tool_off ?? null, c.bastidores ?? null]));
     for (const w of C.whispers || []) {
       const us = (parse(w.users) || []).map(U);
-      wMap.set(w.id, await ins('INSERT INTO whispers (guild_id, users, created) VALUES (?, ?, ?)', [gid, JSON.stringify([...new Set(us)]), w.created]));
+      // canal privado jogador + mestre: guarda o dono (com o id novo) e o nome
+      wMap.set(w.id, await ins('INSERT INTO whispers (guild_id, users, created, priv_owner, priv_name) VALUES (?, ?, ?, ?, ?)', [gid, JSON.stringify([...new Set(us)]), w.created, w.priv_owner != null ? U(w.priv_owner) : null, w.priv_name ?? null]));
     }
     for (const f of s.arquivos || []) {
       const id = crypto.randomBytes(12).toString('hex');
@@ -210,6 +211,8 @@ function makeBackup({ db, q, now, rpgFlush, rpgEvict }) {
     // configurações: o canal do chat da mesa aponta para o canal novo
     const st = parse(C.guild.settings) || {};
     if (st.mesaChat != null && chMap.has(Number(st.mesaChat))) st.mesaChat = chMap.get(Number(st.mesaChat));
+    // espaços: os cargos de "quem vê" viram os ids novos
+    if (Array.isArray(st.espacos)) for (const e of st.espacos) { const r = (Array.isArray(e.roles) ? e.roles : []).map((x) => roleMap.get(x)).filter(Boolean); e.roles = r.length ? r : null; }
     await q('UPDATE guilds SET description = ?, icon = ?, color = ?, settings = ? WHERE id = ?').run(C.guild.description ?? null, C.guild.icon ?? null, C.guild.color, JSON.stringify(st), gid);
     return { channels: chMap.size, messages: mMap.size, mesa: (s.mesa || []).length, arquivos: fMap.size };
   }

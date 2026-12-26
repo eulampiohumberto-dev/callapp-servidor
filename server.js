@@ -1,4 +1,4 @@
-// Servidor central do CallApp.
+// Servidor central do OtterQuest.
 // Guarda contas, servidores, canais e mensagens e faz a "apresentação" entre os PCs para a voz.
 // Voz e vídeo vão direto de PC para PC (ou pelo TURN), não passam por aqui.
 //
@@ -15,12 +15,14 @@ const crypto = require('crypto');
 const path = require('path');
 const { createClient } = require('@libsql/client');
 const { WebSocketServer } = require('ws');
-const { makeBackup } = require('./backup.js');
+const { makeBackup, zipWrite, zipRead } = require('./backup.js');
 const dns = require('dns').promises;
 const TOTP = require('./totp.js');
 const net = require('net');
 const VERSION = process.env.CALLAPP_VERSION || require('./package.json').version; // (CALLAPP_VERSION só nos testes)
 const STARTED = Date.now();
+// build: 8 primeiros caracteres do SHA-256 deste server.js (calculado ao iniciar), para saber QUAL codigo esta no ar
+const BUILD = (() => { try { return crypto.createHash('sha256').update(require('fs').readFileSync(__filename)).digest('hex').slice(0, 8); } catch { return null; } })();
 
 const PORT = Number(process.env.PORT) || 8080;
 const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'callapp.db');
@@ -115,7 +117,7 @@ const SQL = {
   updateRole: q('UPDATE roles SET name = ?, color = ?, perms = ?, hoist = ?, position = ? WHERE id = ?'),
   maxRolePos: q('SELECT COALESCE(MAX(position), 0) AS p FROM roles WHERE guild_id = ?'),
   memberIds: q('SELECT user_id FROM members WHERE guild_id = ?'),
-  channelsOf: q('SELECT id, guild_id, name, type, position, category, announce, media, archived, allow_roles, forum, slowmode FROM channels WHERE guild_id = ? ORDER BY position, id'),
+  channelsOf: q('SELECT id, guild_id, name, type, position, category, announce, media, archived, allow_roles, forum, slowmode, space, tool_off, bastidores FROM channels WHERE guild_id = ? ORDER BY position, id'),
   channel: q('SELECT * FROM channels WHERE id = ?'),
   insertChannel: q('INSERT INTO channels (guild_id, name, type, position, created) VALUES (?, ?, ?, ?, ?)'),
   maxPos: q('SELECT COALESCE(MAX(position), 0) AS p FROM channels WHERE guild_id = ?'),
@@ -148,6 +150,9 @@ const deleteGuildAll = (gid) => db.batch([
   { sql: 'DELETE FROM modlog WHERE guild_id = ?', args: [gid] },
   { sql: 'DELETE FROM bans WHERE guild_id = ?', args: [gid] },
   { sql: 'DELETE FROM emojis WHERE guild_id = ?', args: [gid] },
+  { sql: 'DELETE FROM notebook WHERE guild_id = ?', args: [gid] },
+  { sql: 'DELETE FROM sounds WHERE guild_id = ?', args: [gid] },
+  { sql: 'DELETE FROM music_recent WHERE guild_id = ?', args: [gid] },
   { sql: 'DELETE FROM rpg_docs WHERE channel_id IN (SELECT id FROM channels WHERE guild_id = ?)', args: [gid] },
   { sql: 'DELETE FROM channels WHERE guild_id = ?', args: [gid] },
   { sql: 'DELETE FROM members WHERE guild_id = ?', args: [gid] },
@@ -234,7 +239,7 @@ setInterval(() => { for (const [k, v] of DISCORD_PENDING) if (now() - v.created 
 async function discordCallback(url) {
   const state = url.searchParams.get('state') || '';
   const x = DISCORD_PENDING.get(state);
-  if (!x || x.result) return 'Esse pedido de login venceu. Volte ao CallApp e clique de novo em "Entrar com o Discord".';
+  if (!x || x.result) return 'Esse pedido de login venceu. Volte ao OtterQuest e clique de novo em "Entrar com o Discord".';
   if (url.searchParams.get('error')) { x.result = { error: 'Você cancelou o login no Discord.' }; return 'Login cancelado. Pode fechar esta aba.'; }
   try {
     const tr = await fetch(`${DISCORD.api}/oauth2/token`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
@@ -248,10 +253,10 @@ async function discordCallback(url) {
     if (!/^\d{5,25}$/.test(did)) throw new Error('resposta estranha do Discord');
     const dono = await q('SELECT id FROM users WHERE discord_id = ?').get(did);
     if (x.mode === 'link') {
-      if (dono && dono.id !== x.uid) { x.result = { error: 'Essa conta do Discord já está ligada a outra conta do CallApp.' }; return 'Essa conta do Discord já está ligada a outra conta do CallApp.'; }
+      if (dono && dono.id !== x.uid) { x.result = { error: 'Essa conta do Discord já está ligada a outra conta do OtterQuest.' }; return 'Essa conta do Discord já está ligada a outra conta do OtterQuest.'; }
       await q('UPDATE users SET discord_id = ? WHERE id = ?').run(did, x.uid);
       x.result = { linked: true };
-      return 'Pronto! Sua conta do Discord ficou ligada ao CallApp. Pode fechar esta aba e voltar ao app.';
+      return 'Pronto! Sua conta do Discord ficou ligada ao OtterQuest. Pode fechar esta aba e voltar ao app.';
     }
     let uid = dono?.id;
     if (!uid) {
@@ -264,11 +269,11 @@ async function discordCallback(url) {
       uid = (await q('INSERT INTO users (username, display, color, pass, created, discord_id) VALUES (?, ?, ?, ?, ?, ?)').run(username, display, pick(), hashPassword(crypto.randomBytes(24).toString('hex')), now(), did)).lastInsertRowid;
     }
     x.result = { token: await newSession(uid) };
-    return 'Pronto! Você entrou com o Discord. Pode fechar esta aba e voltar ao CallApp.';
+    return 'Pronto! Você entrou com o Discord. Pode fechar esta aba e voltar ao OtterQuest.';
   } catch (e) {
     console.error('discord', e.message);
     x.result = { error: 'Não deu para entrar com o Discord: ' + e.message };
-    return 'Não deu para entrar com o Discord. Volte ao CallApp e tente de novo.';
+    return 'Não deu para entrar com o Discord. Volte ao OtterQuest e tente de novo.';
   }
 }
 // página simples de troca de senha (abre no navegador pelo link que o mestre gerou)
@@ -295,7 +300,7 @@ async function resetPage(req, url, res) {
       await q('UPDATE users SET pass = ? WHERE id = ?').run(hashPassword(p1), r.user_id);
       await q('UPDATE resets SET used = ? WHERE code = ?').run(now(), c);
       await endAllSessions(r.user_id, null);
-      return out(200, page('Senha trocada', '<h1>Senha trocada!</h1><p>Volte ao CallApp e entre com a senha nova. Os aparelhos que estavam conectados saíram da conta.</p>'));
+      return out(200, page('Senha trocada', '<h1>Senha trocada!</h1><p>Volte ao OtterQuest e entre com a senha nova. Os aparelhos que estavam conectados saíram da conta.</p>'));
     }
   }
   const r = await q('SELECT r.*, u.username FROM resets r JOIN users u ON u.id = r.user_id WHERE r.code = ?').get(c);
@@ -322,16 +327,43 @@ function publicBase(req) {
 const userConns = new Map(); // userId -> Set<conn>
 const voice = new Map();     // userId -> { conn, guildId, channelId, state }
 
-const send = (conn, obj) => { if (conn.ws.readyState === 1) conn.ws.send(JSON.stringify(obj)); };
+const send = (conn, obj) => { if (conn.ws.readyState === 1) conn.ws.send(JSON.stringify(obj, semMarcaVazia)); };
+// Bastidores: canal comum vai sem o campo "bastidores" (quem não entra não vê nem o nome dele)
+const semMarcaVazia = (k, v) => (k === 'bastidores' && !v ? undefined : v);
 const toUser = (uid, ev, d) => { for (const c of userConns.get(uid) || []) send(c, { t: 'ev', ev, d }); };
 const toGuild = async (gid, ev, d) => { for (const uid of await memberSet(gid)) toUser(uid, ev, d); };
 const isOnline = (uid) => (userConns.get(uid)?.size || 0) > 0;
 const isMember = async (gid, uid) => (await memberSet(gid)).has(uid);
 
 // ------------------------------------------------------------------ cargos e permissões (como no Discord)
-const P = { MANAGE_GUILD: 1, MANAGE_CHANNELS: 2, MANAGE_ROLES: 4, KICK: 8, MANAGE_MESSAGES: 16, MANAGE_NICKS: 32, RPG_MASTER: 64, CO_MASTER: 128, SPECTATOR: 256 };
-const P_ALL = 255;
-const P_ROLE = 511; // bits que um cargo pode ter (inclui Espectador, que só tira poderes: qualquer mestre pode dar)
+const P = { MANAGE_GUILD: 1, MANAGE_CHANNELS: 2, MANAGE_ROLES: 4, KICK: 8, MANAGE_MESSAGES: 16, MANAGE_NICKS: 32, RPG_MASTER: 64, CO_MASTER: 128, SPECTATOR: 256, VIEW_SHEETS: 512, MAP_CONTROL: 1024 };
+const P_ALL = 255 | P.VIEW_SHEETS | P.MAP_CONTROL;
+const P_ROLE = 2047; // bits que um cargo pode ter (inclui Espectador, que só tira poderes: qualquer mestre pode dar)
+// cargos prontos de toda campanha. Jogador não tem bits: o dia a dia já é de todos e a própria ficha já é só do dono.
+const CARGOS_PRONTOS = [
+  { nome: 'Mestre', cor: '#e67e22', perms: P.MANAGE_CHANNELS | P.MANAGE_ROLES | P.KICK | P.MANAGE_MESSAGES | P.MANAGE_NICKS | P.RPG_MASTER | P.CO_MASTER | P.VIEW_SHEETS | P.MAP_CONTROL },
+  { nome: 'Jogador', cor: '#3498db', perms: 0 },
+  { nome: 'Espectador', cor: '#95a5a6', perms: P.SPECTATOR },
+];
+// cria o que falta (por nome; Espectador também pelo bit) sem mexer em cargo que já existe. Devolve os ids dos 3.
+async function garantirCargosProntos(gid) {
+  const rs = await q('SELECT id, name, perms, position FROM roles WHERE guild_id = ?').all(gid);
+  let topo = rs.reduce((m, r) => Math.max(m, r.position || 0), 0);
+  const ids = {};
+  for (const c of CARGOS_PRONTOS) {
+    let r = rs.find((x) => String(x.name).toLowerCase() === c.nome.toLowerCase());
+    if (!r && c.perms === P.SPECTATOR) r = rs.find((x) => (x.perms & P.SPECTATOR) === P.SPECTATOR);
+    if (!r) {
+      const pos = c.nome === 'Mestre' ? ++topo : 0;
+      const id = (await q('INSERT INTO roles (guild_id, name, color, perms, position, hoist, created) VALUES (?, ?, ?, ?, ?, ?, ?)').run(gid, c.nome, c.cor, c.perms, pos, 1, now())).lastInsertRowid;
+      r = { id: Number(id) };
+      roleCache.delete(Number(gid));
+    }
+    ids[c.nome] = r.id;
+  }
+  return ids;
+}
+const ehCampanha = (g) => { try { return !!JSON.parse(g?.settings || '{}').campanha; } catch { return false; } };
 const roleCache = new Map(); // guildId -> { roles: Map(id -> cargo), mr: Map(userId -> Set(roleId)) }
 async function guildRoles(gid) {
   gid = Number(gid);
@@ -398,8 +430,11 @@ async function normalizeRoles(gid) {
 
 // ------------------------------------------------------------------ canais privados
 // allow_roles = cargos que veem o canal (null = todos). O dono e quem é mestre ou gerencia canais sempre veem.
-const chanRoles = (c) => { try { const a = c && c.allow_roles ? JSON.parse(c.allow_roles) : null; return Array.isArray(a) && a.length ? a.map(Number) : null; } catch { return null; } };
+// Bastidores (categoria só do mestre): sempre "restrito", para que listas, avisos e busca nunca o mandem a ninguém por engano.
+// Quem vê de verdade é decidido só em canSeeChannelSync (dono, Mestre ou Co-mestre; nem "Gerenciar canais" dá acesso).
+const chanRoles = (c) => { if (c && c.bastidores) return [-1]; try { const a = c && c.allow_roles ? JSON.parse(c.allow_roles) : null; return Array.isArray(a) && a.length ? a.map(Number) : null; } catch { return null; } };
 function canSeeChannelSync(g, c, uid) {
+  if (c && c.bastidores) return g.owner_id === uid || !!(permsSync(g, uid) & (P.RPG_MASTER | P.CO_MASTER));
   const allow = chanRoles(c); if (!allow) return true;
   if (g.owner_id === uid || (permsSync(g, uid) & (P.MANAGE_CHANNELS | P.RPG_MASTER))) return true;
   const mine = roleCache.get(g.id)?.mr.get(uid);
@@ -408,7 +443,7 @@ function canSeeChannelSync(g, c, uid) {
 const privCache = new Map(); // channelId -> { gid, allow_roles } (só o que importa para saber quem vê)
 async function chanPriv(cid) {
   cid = Number(cid);
-  if (!privCache.has(cid)) { const c = await SQL.channel.get(cid); privCache.set(cid, c ? { id: c.id, guild_id: c.guild_id, allow_roles: c.allow_roles || null } : null); }
+  if (!privCache.has(cid)) { const c = await SQL.channel.get(cid); privCache.set(cid, c ? { id: c.id, guild_id: c.guild_id, allow_roles: c.allow_roles || null, bastidores: c.bastidores ? 1 : 0 } : null); }
   return privCache.get(cid);
 }
 // quem recebe os eventos de um canal: null = todos os membros
@@ -419,23 +454,157 @@ async function channelAudience(cid) {
   return [...(await memberSet(g.id))].filter((u) => canSeeChannelSync(g, c, u));
 }
 // alguém ganhou ou perdeu cargo (ou o cargo mudou): manda de novo a lista de canais que cada um vê
-async function refreshChannelsFor(g, uids) {
+async function refreshChannelsFor(g, uids, force) {
   const chs = await SQL.channelsOf.all(g.id);
-  if (!chs.some(chanRoles)) return;
+  if (!force && !chs.some(chanRoles)) return;
   await guildRoles(g.id);
   for (const uid of uids) {
     const mine = chs.filter((c) => canSeeChannelSync(g, c, uid));
     toUser(uid, 'channelsRefresh', { guildId: g.id, channels: mine });
-    const v = voice.get(uid); if (v && v.guildId === g.id && !mine.some((c) => c.id === v.channelId)) await kickFromVoice(uid);
+    // saiu da lista (cargo) ou a ferramenta de chamada foi desligada: sai da voz
+    const v = voice.get(uid); if (v && v.guildId === g.id && (!mine.some((c) => c.id === v.channelId) || mine.some((c) => c.id === v.channelId && c.tool_off))) await kickFromVoice(uid);
     for (const c of chs) if (!mine.includes(c)) { const t = rpgTables.get(c.id); if (t) for (const cn of t.subs) if (cn.uid === uid) { t.subs.delete(cn); cn.rpg?.delete(c.id); } }
   }
 }
+// ------------------------------------------------------------------ canal privado jogador + mestre (Bloco 7)
+// Cada jogador de campanha tem um canal só com o mestre. Fica na tabela de sussurros (colunas priv_owner e priv_name),
+// assim as mensagens, rolagens e sussurros do mestre reaproveitam tudo o que já existe.
+// Quem vê não é uma lista gravada: é sempre o dono do canal + quem é mestre agora.
+const privAllowed = async (g, w, uid) => uid === w.priv_owner || (await isMaster(g, uid));
+async function privUsers(g, w) { return [...new Set([w.priv_owner, ...(await mastersOf(g))])].sort((a, b) => a - b); }
+async function privPayload(g, w) {
+  const sh = (await guildSheets(g.id)).find((s) => s.owner === w.priv_owner);
+  return { id: w.id, guild_id: g.id, users: await privUsers(g, w), priv: true, owner: w.priv_owner, name: w.priv_name,
+    retrato: sh && sh.imageId ? { cid: sh.cid, imageId: sh.imageId, color: sh.color } : null };
+}
+async function privAvisar(g, w) {
+  const p = await privPayload(g, w);
+  for (const u of p.users) toUser(u, 'whisper', p);
+}
+// cria o canal do jogador (se faltar) e ajusta o nome ao primeiro personagem dele; nunca apaga nada
+async function ensurePrivado(g, uid, avisar = true) {
+  if (!g || !ehCampanha(g) || !(await isMember(g.id, uid)) || (await isMaster(g, uid))) return null;
+  if (ehEspectador(await perms(g, uid))) return null; // quem só assiste não tem personagem nem canal
+  let w = await q('SELECT * FROM whispers WHERE guild_id = ? AND priv_owner = ?').get(g.id, uid);
+  const sh = (await guildSheets(g.id)).find((s) => s.owner === uid);
+  const base = sh?.name || (await SQL.userById.get(uid))?.display || 'Jogador';
+  const nome = `🔒 ${base} · Mestre`;
+  if (!w) {
+    const id = (await q('INSERT INTO whispers (guild_id, users, created, priv_owner, priv_name) VALUES (?, ?, ?, ?, ?)').run(g.id, '[]', now(), uid, nome)).lastInsertRowid;
+    w = { id, guild_id: g.id, users: '[]', created: now(), priv_owner: uid, priv_name: nome };
+  } else if (w.priv_name !== nome) {
+    await q('UPDATE whispers SET priv_name = ? WHERE id = ?').run(nome, w.id); w.priv_name = nome;
+  } else return w;
+  if (avisar) await privAvisar(g, w);
+  return w;
+}
+async function ensurePrivados(g) {
+  for (const uid of await memberSet(g.id)) await ensurePrivado(g, uid, false);
+}
+const CAT_BASTIDORES = 'Bastidores';
+const veBastidores = (g, uid) => canSeeChannelSync(g, { bastidores: 1 }, uid);
+// Bastidores: categoria secreta com 4 canais (só mestre e co-mestre veem). Campanha nova ganha na criação;
+// campanha antiga ganha ao subir o servidor. Só cria: se já tem algum canal de Bastidores, não mexe em nada.
+const BASTIDORES_CANAIS = ['rolador', 'anotações', 'preparo', 'npcs'];
+async function ensureBastidores(g) {
+  if (!ehCampanha(g)) return;
+  const chs = await SQL.channelsOf.all(g.id);
+  if (chs.some((c) => c.bastidores)) return;
+  const pos = (await SQL.maxPos.get(g.id)).p + 1;
+  await db.batch(BASTIDORES_CANAIS.map((n, i) => ({ sql: 'INSERT INTO channels (guild_id, name, type, position, created, category, bastidores) VALUES (?, ?, ?, ?, ?, ?, 1)', args: [g.id, n, 'text', pos + i, now(), CAT_BASTIDORES] })), 'write');
+}
+// o que cada pessoa pode ver da lista de privados (o jogador só o dele; o mestre, todos)
+async function privListaPara(g, uid) {
+  const out = [];
+  for (const w of await q('SELECT * FROM whispers WHERE guild_id = ? AND priv_owner IS NOT NULL').all(g.id)) if (await privAllowed(g, w, uid)) out.push(await privPayload(g, w));
+  return out;
+}
+// mudou quem é mestre: cada um recebe de novo a lista que pode ver
+async function refreshPrivFor(g, uids) {
+  if (!ehCampanha(g)) return;
+  for (const uid of uids) toUser(uid, 'privRefresh', { guildId: g.id, list: await privListaPara(g, uid) });
+}
+const privSeen = new Map(); // "gid:caminho da ficha" -> último nome visto (para não refazer a conta a cada letra digitada)
+// ------------------------------------------------------------------ espaços (grupos de abas)
+// Um espaço junta canais como abas (chat, chamada, mesa, páginas) e ferramentas sem canal (agenda, fichas).
+// A lista fica em guilds.settings.espacos: [{ id, name, desc, color, icon, slow, roles, extras }].
+// Cada canal guarda o id do espaço em channels.space; ferramenta desligada = channels.tool_off.
+// "Quem vê o espaço" (roles) é gravado em allow_roles dos canais dele, então o filtro dos canais privados já cuida do resto.
+const ESP_ICONES = ['taverna', 'sessao', 'campanha', 'dados', 'caderno', 'cinema'];
+const ESP_EXTRAS = ['agenda', 'fichas'];
+const MODELO_RPG = [
+  { name: 'Taverna', icon: 'taverna', color: '#d9a24e', desc: 'Conversa e voz do grupo, fora do jogo.', chans: ['geral', 'fora-de-jogo', 'Chamada', 'Taverna'], extras: {} },
+  { name: 'Sessão', icon: 'sessao', color: '#8b6cf6', desc: 'A mesa de jogo e as sessões marcadas.', chans: ['em-personagem', 'Mesa', 'Voz da mesa'], extras: { agenda: true } },
+  { name: 'Campanha', icon: 'campanha', color: '#4aa3e0', desc: 'Diário, aparências e fichas dos personagens.', chans: ['diário', 'aparências'], extras: { fichas: true } },
+  { name: 'Rolagem de dados', icon: 'dados', color: '#e0584f', desc: 'Role dados no chat com /r 1d20+5.', chans: ['rolagens'], extras: {} },
+  { name: 'Informações', icon: 'caderno', color: '#3bbf8f', desc: 'Avisos e regras da casa.', chans: ['avisos', 'regras-da-casa'], extras: {} },
+];
+function espacosDe(g) { const l = settingsOf(g).espacos; return Array.isArray(l) ? l : []; }
+async function gravarEspacos(g, lista) {
+  const s = { ...settingsOf(g), espacos: lista };
+  await q('UPDATE guilds SET settings = ? WHERE id = ?').run(JSON.stringify(s), g.id);
+  g.settings = JSON.stringify(s);
+  await toGuild(g.id, 'guildUpdate', { guildId: g.id, settings: s });
+}
+// cada pessoa recebe de novo a lista dos canais que vê (espaço, ferramenta ligada ou desligada, quem vê)
+async function espacosEnviar(g) { await refreshChannelsFor(g, [...(await memberSet(g.id))], true); }
+function limparEspaco(d, base, rc) {
+  const e = { ...base };
+  if (d.name !== undefined) e.name = str(d.name, 1, 40, 'O nome do espaço');
+  if (d.desc !== undefined) e.desc = String(d.desc || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+  if (d.color !== undefined) e.color = color(d.color);
+  if (d.icon !== undefined) e.icon = ESP_ICONES.includes(d.icon) ? d.icon : 'taverna';
+  if (d.slow !== undefined) { const n = Number(d.slow) || 0; if (!LENTOS.includes(n)) fail('Tempo do modo lento inválido.'); e.slow = n; }
+  if (d.roles !== undefined) {
+    const ids = [...new Set((Array.isArray(d.roles) ? d.roles : []).map(Number))].filter((id) => rc.roles.has(id));
+    e.roles = ids.length ? ids : null;
+  }
+  return e;
+}
+// onde o canal "mora" na lateral: no espaço dele (solto = "Outros canais"); sem espaços, na categoria; sem categorias, na seção do tipo
+function grupoDaLateral(g, todos) {
+  const esps = espacosDe(g), vivos = todos.filter((c) => !c.archived);
+  const modo = esps.length ? 'espaco' : vivos.some((c) => c.category) ? 'categoria' : 'tipo';
+  const chave = (c) => (modo === 'espaco' ? (c.space && esps.some((e) => e.id === c.space) ? c.space : '') : modo === 'categoria' ? (c.category || '') : c.type);
+  return { modo, chave, vivos };
+}
+// põe um canal no espaço: herda quem vê (se o espaço for restrito) e o modo lento
+async function colocarNoEspaco(g, ch, esp) {
+  const allow = esp.roles && esp.roles.length ? JSON.stringify(esp.roles) : (ch.allow_roles ?? null);
+  const slow = ch.type === 'text' && !ch.announce && esp.slow ? esp.slow : null;
+  await q('UPDATE channels SET space = ?, allow_roles = ?, slowmode = COALESCE(?, slowmode) WHERE id = ?').run(esp.id, allow, slow, ch.id);
+  privCache.delete(ch.id);
+  Object.assign(ch, { space: esp.id, allow_roles: allow }, slow ? { slowmode: slow } : {});
+}
+// modelo de campanha de RPG: Taverna, Sessão, Campanha, Rolagem de dados e Informações, com os canais que já existem
+async function aplicarModelo(g, criarVoz) {
+  if (espacosDe(g).length) fail('Esta campanha já tem espaços.');
+  let chs = await SQL.channelsOf.all(g.id);
+  if (criarVoz && !chs.some((c) => ['chamada', 'taverna'].includes(c.name.toLowerCase()) && c.type === 'voice')) {
+    await SQL.insertChannel.run(g.id, 'Chamada', 'voice', (await SQL.maxPos.get(g.id)).p + 1, now());
+    chs = await SQL.channelsOf.all(g.id);
+  }
+  const usados = new Set(), lista = [], stmts = [];
+  for (const m of MODELO_RPG) {
+    const meus = m.chans.map((n) => chs.find((c) => c.name.toLowerCase() === n.toLowerCase() && !usados.has(c.id))).filter(Boolean);
+    if (!meus.length) continue;
+    const id = 'e' + (lista.length + 1);
+    lista.push({ id, name: m.name, desc: m.desc, color: m.color, icon: m.icon, slow: 0, roles: null, extras: { ...m.extras } });
+    for (const c of meus) { usados.add(c.id); stmts.push({ sql: 'UPDATE channels SET space = ? WHERE id = ?', args: [id, c.id] }); }
+  }
+  if (!lista.length) fail('Não achei os canais do modelo nesta campanha. Crie os espaços à mão.');
+  // a voz da Taverna se chama Chamada (nome igual ao do espaço confunde); só renomeia se não houver outra Chamada
+  const velha = chs.find((c) => c.type === 'voice' && c.name === 'Taverna' && usados.has(c.id));
+  if (velha && !chs.some((c) => c.name.toLowerCase() === 'chamada')) stmts.push({ sql: 'UPDATE channels SET name = ? WHERE id = ?', args: ['Chamada', velha.id] });
+  if (stmts.length) await db.batch(stmts, 'write');
+  await gravarEspacos(g, lista);
+}
 async function guildPayload(g, uid) {
-  const [all, members, rc, emojis] = await Promise.all([SQL.channelsOf.all(g.id), SQL.membersOf.all(g.id), guildRoles(g.id), q('SELECT id, name, data FROM emojis WHERE guild_id = ? ORDER BY name').all(g.id)]);
+  const [all, members, rc, emojis, sounds] = await Promise.all([SQL.channelsOf.all(g.id), SQL.membersOf.all(g.id), guildRoles(g.id), q('SELECT id, name, data FROM emojis WHERE guild_id = ? ORDER BY name').all(g.id), soundsDe(g.id)]);
   const channels = uid == null ? all : all.filter((c) => canSeeChannelSync(g, c, uid));
   return {
     id: g.id, name: g.name, owner_id: g.owner_id, color: g.color, icon: g.icon || null, description: g.description || '', channels, settings: settingsOf(g),
-    roles: rolesPayload(rc), emojis,
+    roles: rolesPayload(rc), emojis, sounds,
     members: members.map((u) => ({ ...u, status: u.status === 'invisible' ? 'offline' : u.status || 'online', nick: u.nick || null, roles: [...(rc.mr.get(u.id) || [])], online: visibleOnline(u.id, u.status), activity: activities.get(u.id) || null, custom: customOf(u), custom_status: undefined, custom_until: undefined })),
     voice: [...voice.entries()].filter(([, v]) => v.guildId === g.id).map(([uid, v]) => ({ userId: uid, channelId: v.channelId, state: v.state })),
     narracao: all.filter((c) => NARRA.has(c.id)).map((c) => narraPayload(c.id)),
@@ -481,7 +650,7 @@ async function buscar(u, maxBytes, aceitar) {
   let url = u;
   for (let i = 0; i < 4; i++) {
     const x = await urlSegura(url); if (!x) return null;
-    const r = await fetch(x, { redirect: 'manual', signal: AbortSignal.timeout(5000), headers: { 'user-agent': 'CallApp-Previa/1.0', accept: aceitar } }).catch(() => null);
+    const r = await fetch(x, { redirect: 'manual', signal: AbortSignal.timeout(5000), headers: { 'user-agent': 'OtterQuest-Previa/1.0', accept: aceitar } }).catch(() => null);
     if (!r) return null;
     if (r.status >= 300 && r.status < 400 && r.headers.get('location')) { url = new URL(r.headers.get('location'), x).href; continue; }
     if (!r.ok || !r.body) return null;
@@ -562,6 +731,20 @@ async function agendaItems(gid) {
   }
   return out.sort((x, y) => x.start - y.start);
 }
+// sessões que já passaram (as últimas 20), com as respostas guardadas só para consulta
+async function agendaPast(gid) {
+  const out = [], t = now(), W = 7 * DAY;
+  for (const a of await q('SELECT * FROM agenda WHERE guild_id = ? ORDER BY start DESC').all(gid)) {
+    const occ = agendaOcc(a, t);
+    // sessão única que passou, ou a última vez de uma semanal (a anterior à próxima)
+    const last = occ == null ? a.start : a.repeat === 'semanal' && occ - W >= a.start ? occ - W : null;
+    if (last == null || last + AGENDA_RUN > t) continue;
+    const rsvp = {};
+    for (const r of await q('SELECT user_id, answer FROM agenda_rsvp WHERE agenda_id = ? AND occ = ?').all(a.id, last)) rsvp[r.user_id] = r.answer;
+    out.push({ id: a.id, guildId: gid, title: a.title, description: a.description, start: last, repeat: a.repeat, by: a.created_by, rsvp, past: true });
+  }
+  return out.sort((x, y) => y.start - x.start).slice(0, 20);
+}
 async function needChannel(conn, cid, ownerOnly) {
   const c = await SQL.channel.get(Number(cid));
   if (!c) fail('Canal não encontrado.');
@@ -582,7 +765,9 @@ async function leaveVoice(uid, conn) {
   const v = voice.get(uid);
   if (!v || (conn && v.conn !== conn)) return;
   voice.delete(uid);
+  if (![...voice.values()].some((x) => x.channelId === v.channelId)) MUSICA.delete(v.channelId); // chamada vazia: some a fila
   await toGuild(v.guildId, 'voice', { userId: uid, guildId: v.guildId, channelId: null });
+  await transmSaiu(uid, v);
   const n = NARRA.get(v.channelId);
   if (n) { // narração: some a mão de quem saiu; a voz vazia desliga o modo
     n.maos.delete(uid); n.voz.delete(uid);
@@ -615,7 +800,7 @@ async function rpgTable(conn, cid) {
     const c = await SQL.channel.get(cid);
     if (!c || c.type !== 'rpg') fail('Mesa não encontrada.');
     const g = await SQL.guild.get(c.guild_id);
-    t = { cid, gid: c.guild_id, ownerId: g.owner_id, docs: new Map(), subs: new Set(), dirty: new Set(), idleSince: 0 };
+    t = { cid, gid: c.guild_id, ownerId: g.owner_id, docs: new Map(), subs: new Set(), dirty: new Set(), idleSince: 0, mestreEdita: settingsOf(g).mestreEditaFichas !== false };
     t.ready = (async () => {
       await guildRoles(c.guild_id); // para saber quem tem o cargo de mestre
       const rows = await q("SELECT path, data, v FROM rpg_docs WHERE channel_id = ? AND path NOT LIKE 'images/%'").all(cid);
@@ -632,6 +817,9 @@ async function rpgTable(conn, cid) {
 }
 // mestre da mesa: o dono do servidor ou quem tem um cargo com "Mestre das mesas"
 const rpgMaster = (t, conn) => t.ownerId === conn.uid || !!(permsSync({ id: t.gid, owner_id: t.ownerId }, conn.uid) & P.RPG_MASTER);
+
+// quem entra nos Bastidores (dono, Mestre, Co-mestre): lê e grava o preparo, mas não vira mestre do mapa
+const rpgBastidor = (t, conn) => veBastidores({ id: t.gid, owner_id: t.ownerId }, conn.uid);
 
 // C69: a névoa vale no servidor. Token ou desenho que está sob névoa coberta não sai para o jogador.
 // Mesma conta do app (fogCellAt): célula = floor((x - x0) / size), linha e coluna dentro de cols/rows.
@@ -706,9 +894,13 @@ function tokenVisivelNoServidor(t, conn, id, data) {
 }
 
 function rpgCanRead(t, conn, path, data) {
-  if (!data) return true;
   const col = path.split('/')[0];
+  if (col === 'mestre') return rpgBastidor(t, conn); // Bastidores: rascunhos, tabelas e preparo (nem o aviso de apagado vai a jogador)
+  if (!data) return true;
   if (col === 'secretRolls') return rpgMaster(t, conn);
+  if (col === 'sheets' && data.modelo) return rpgBastidor(t, conn); // biblioteca de NPCs (com os segredos): nem quem a criou e deixou de ser co-mestre
+  if (col === 'rolls' && data.stub) return rpgMaster(t, conn); // aviso antigo "rolou em segredo": só o mestre recebe (nenhum jogador vê)
+  if (col === 'rolls' && Array.isArray(data.para)) return data.para.includes(conn.uid); // rolagem de conversa privada
   // fichas: o jogador recebe as dele, e as de outros só se estiverem na iniciativa (não ocultas); o mestre recebe todas
   if (col === 'sheets') {
     if (rpgMaster(t, conn) || data.owner === String(conn.uid)) return true;
@@ -731,10 +923,23 @@ function rpgCanRead(t, conn, path, data) {
 function dadoParaQuem(t, conn, path, data) {
   if (!data || path !== 'state/luz' || !data.paredes || rpgMaster(t, conn)) return data;
   const paredes = {};
-  for (const [id, w] of Object.entries(data.paredes)) if (!(w && w.secreta)) paredes[id] = w;
+  for (const [id, w] of Object.entries(data.paredes)) {
+    if (w && w.secreta) continue;
+    // a cor da parede é do mestre: só vai para o jogador se a parede estiver marcada "Mostrar para jogadores" (cj)
+    if (w && w.cor != null && !(w.cj === 1 || w.cj === true)) { const { cor: _cor, ...resto } = w; paredes[id] = resto; } else paredes[id] = w;
+  }
   return { ...data, paredes };
 }
 // o token é meu: pelo campo owner ou por estar ligado a uma ficha minha
+// campos de token que só o mestre muda (no token do jogador o valor pode ficar igual, mas não pode mudar)
+const TOKEN_SO_MESTRE = ['tam', 'size', 'aura', 'luz', 'visao', 'sensLuz', 'olhos', 'bando', 'pai', 'locked'];
+const TOKEN_SO_MESTRE_NOVO = ['hidden', 'locked', 'nomeModo', 'olhos', 'bando', 'aura', 'pai'];
+// escrever num token: se ele tem dono, só o dono; sem dono, vale a ficha ligada
+function tokenEscrevivel(t, data, me) {
+  if (!data) return false;
+  if (data.owner != null && data.owner !== '') return String(data.owner) === me;
+  return tokenMine(t, data, me);
+}
 function tokenMine(t, data, me) {
   if (!data) return false;
   if (data.owner != null && String(data.owner) === me) return true;
@@ -759,25 +964,133 @@ function soAbrirPortaDeJogador(old, data) {
   }
   return true;
 }
+// Tabuleiro: "state/assentos" = { s: { "<id da pessoa>": vaga } }. vaga = número de 0 até (vagas - 1), ou -1 = na Fila (por escolha).
+// Regras (valem aqui, mesmo mexendo direto nos dados): cada um muda só o próprio lugar (o mestre muda o de todos);
+// vaga ocupada por outra pessoa é recusada; o dono (mestre) não senta em vaga de jogador; só gente da campanha.
+function vagasDaMesa(t) { const n = Number(t.docs.get('state/mesa')?.data?.vagas); return [3, 4, 5, 6].includes(n) ? n : 5; }
+function assentosCheck(t, conn, old, data, master) {
+  const me = String(conn.uid), deny = () => fail('Sem permissão para sentar aí.');
+  const ruim = (x) => !x || typeof x !== 'object' || Array.isArray(x);
+  if (data && (ruim(data) || Object.keys(data).some((k) => k !== 's') || (data.s != null && ruim(data.s)))) deny();
+  const novo = (data && data.s) || {}, velho = (old && !ruim(old) && old.s) || {};
+  if (Object.keys(novo).length > 60) deny();
+  const vagas = vagasDaMesa(t), donos = new Set();
+  for (const u of new Set([...Object.keys(novo), ...Object.keys(velho)])) {
+    if (novo[u] === velho[u]) continue;
+    if (!master && u !== me) deny(); // ninguém mexe no lugar de outro
+    if (novo[u] === undefined) continue; // saiu da lista: ok (a própria pessoa ou o mestre)
+    const v = novo[u];
+    if (!Number.isInteger(v) || v < -1 || v >= vagas) deny();
+    if (String(t.ownerId) === u || !memberCache.get(t.gid)?.has(Number(u))) deny();
+  }
+  for (const v of Object.values(novo)) { if (v < 0) continue; if (donos.has(v)) fail('Essa vaga já está ocupada.'); donos.add(v); }
+}
+// diminuiu as vagas: quem estava em vaga que não existe mais vai para a Fila
+function podarAssentos(t) {
+  const a = t.docs.get('state/assentos'); if (!a || !a.data || !a.data.s) return null;
+  const vagas = vagasDaMesa(t), s = { ...a.data.s }; let mudou = false;
+  for (const [u, v] of Object.entries(s)) if (v >= vagas) { s[u] = -1; mudou = true; }
+  if (!mudou) return null;
+  const data = { s }, v = a.v + 1;
+  t.docs.set('state/assentos', { data, v }); t.dirty.add('state/assentos');
+  return { path: 'state/assentos', data, v };
+}
+// Vaga automática (Tabuleiro ligado): quem está na mesa e ainda não tem lugar recebe a primeira vaga livre, na ordem de chegada.
+// Se não couber, fica sem registro (Fila) e é sentado assim que uma vaga liberar. O servidor decide e avisa todos: as telas não divergem.
+// `tirar` = id de quem acabou de sair (perde o lugar). Devolve a mudança para transmitir, ou null.
+function assentosAuto(t, tirar) {
+  if (!t.docs.get('state/mesa')?.data?.on) return null;
+  const a = t.docs.get('state/assentos'), s = { ...((a && a.data && a.data.s) || {}) };
+  let mudou = false;
+  if (tirar != null && s[String(tirar)] !== undefined) { delete s[String(tirar)]; mudou = true; }
+  const vagas = vagasDaMesa(t), usados = new Set(Object.values(s).filter((v) => Number.isInteger(v) && v >= 0)), vistos = new Set();
+  for (const c of t.subs) { // ordem de chegada na mesa
+    if (c.ws.readyState !== 1 || !memberCache.get(t.gid)?.has(c.uid)) continue;
+    const k = String(c.uid);
+    if (k === String(t.ownerId) || vistos.has(k)) continue;
+    vistos.add(k);
+    if (s[k] !== undefined) continue;
+    let i = 0; while (i < vagas && usados.has(i)) i++;
+    if (i >= vagas) continue; // sem vaga: Fila
+    s[k] = i; usados.add(i); mudou = true;
+  }
+  if (!mudou) return null;
+  const data = { s }, v = (a ? a.v : 0) + 1;
+  t.docs.set('state/assentos', { data, v }); t.dirty.add('state/assentos');
+  return { path: 'state/assentos', data, v };
+}
+// Pedido C: o caminho do centro do token (do lugar antigo ao novo) cruza parede, janela, cortina ou porta fechada?
+// Vale com a luz ligada na cena, a não ser que o mestre desligue "Parede bloqueia jogadores" (bloqMov === false).
+// Paredes invisíveis e secretas contam (o servidor tem todas). Mesma conta do app (luz-mesa.js, movimentoBloqueado).
+function paredeNoCaminho(t, old, data) {
+  if (!LUZ.temLinha || typeof data.x !== 'number' || typeof data.y !== 'number' || typeof old.x !== 'number' || typeof old.y !== 'number') return false;
+  if (data.x === old.x && data.y === old.y) return false;
+  const lz = t.docs.get('state/luz')?.data;
+  if (!lz || !lz.on || lz.bloqMov === false || !lz.paredes) return false;
+  const segs = Object.values(lz.paredes).filter((w) => w && !(w.d && w.o) && Array.isArray(w.a) && Array.isArray(w.b)).map((w) => ({ a: { x: w.a[0], y: w.a[1] }, b: { x: w.b[0], y: w.b[1] } }));
+  if (!segs.length) return false;
+  const gsz = t.docs.get('state/map')?.data?.grid?.size || 70, tam = data.size ?? old.size;
+  return !LUZ.temLinha(centroServidor({ ...old, size: tam }, gsz), centroServidor({ x: data.x, y: data.y, size: tam }, gsz), segs);
+}
 function rpgCheck(t, conn, path, old, data) {
   const me = String(conn.uid), master = rpgMaster(t, conn);
   const [col, id] = path.split('/');
   const deny = () => fail('Sem permissão para alterar isso na mesa.');
+  // biblioteca de NPCs: o co-mestre também cria, edita e tira (só o que é e continua sendo modelo)
+  if (col === 'sheets' && (old ? old.modelo : data?.modelo) && (!data || data.modelo) && rpgBastidor(t, conn)) return;
+  if (col === 'sheets' && (old?.modelo || data?.modelo) && !rpgBastidor(t, conn)) deny();
   switch (col) {
+    case 'mestre': // Bastidores: só mestre e co-mestre
+      if (!rpgBastidor(t, conn)) deny();
+      return;
     case 'state':
       // L6: jogador só mexe no estado da luz para abrir/fechar uma porta que o mestre liberou
       if (!master && id === 'luz' && soAbrirPortaDeJogador(old, data)) return;
+      // cor e invisível das paredes: só o mestre grava (jogador cai na regra de permissão abaixo); a cor tem de ser #rrggbb (ou vazia = padrão)
+      if (id === 'luz' && data && data.paredes && typeof data.paredes === 'object') {
+        for (const w of Object.values(data.paredes)) {
+          if (w && w.cor != null && w.cor !== '' && !/^#[0-9a-f]{6}$/i.test(String(w.cor))) fail('Cor de parede inválida.');
+          if (w && w.inv != null && ![0, 1, true, false].includes(w.inv)) fail('Valor de parede invisível inválido.');
+          if (w && w.cj != null && ![0, 1, true, false].includes(w.cj)) fail('Valor de "mostrar cor para jogadores" inválido.');
+        }
+      }
+      if (id === 'assentos') { assentosCheck(t, conn, old, data, master); return; } // tabuleiro: quem senta em qual vaga
+      // iniciativa: jogador rola e tira a propria entrada, mas so passa o turno (ou muda a rodada) se for a vez dele
+      if (!master && id === 'init') {
+        const o = old || {}, n = data || {};
+        if ((o.turnId ?? null) !== (n.turnId ?? null) || (o.round ?? 1) !== (n.round ?? 1)) {
+          const vez = (o.list || []).find((x) => x && x.id === o.turnId);
+          if (!vez || String(vez.uid) !== me) deny();
+        }
+        return;
+      }
       if (!master && id !== 'init') deny(); return;
     case 'tokens': {
       if (master) return;
       // jogador: cria tokens que ficam dele; só mexe nos seus (pelo campo dono ou pela ficha dele);
       // não troca o dono, a ficha ligada nem a visibilidade; token travado só o mestre move
-      if (!old) { if (!data) deny(); data.owner = me; return; }
-      if (!tokenMine(t, old, me)) deny();
+      if (!old) {
+        if (!data) deny();
+        data.owner = me;
+        // token novo de jogador nasce sem poderes de mestre (oculto, travado, luz de visão alheia, bando, nome no mapa)
+        for (const k of TOKEN_SO_MESTRE_NOVO) delete data[k];
+        if (data.sheetId && String(t.docs.get('sheets/' + data.sheetId)?.data?.owner) !== me) deny();
+        return;
+      }
+      // só é "dele" se o dono do token é ele (token sem dono: vale a ficha dele). Token de dono mestre/outro jogador nunca vale pela ficha.
+      if (!tokenEscrevivel(t, old, me)) deny();
       if (old.locked && (!data || data.x !== old.x || data.y !== old.y || !data.locked)) deny();
+      // Pedido C: jogador não atravessa parede nem porta fechada (o mestre passou direto, acima)
+      if (data && paredeNoCaminho(t, old, data)) fail('Parede no caminho: o token não atravessa.');
       if (data && (String(data.owner ?? '') !== String(old.owner ?? '') || !!data.hidden !== !!old.hidden)) deny();
       // Bloco 2: o modo do nome no mapa ("nunca", "ao passar o mouse", "sempre") é só do mestre
       if (data && (data.nomeModo ?? null) !== (old.nomeModo ?? null)) deny();
+      // configurações do token (tamanho, aura, luz, visão, bando, anexo): só o mestre muda, mesmo no token do jogador
+      // (exceção: Forma Selvagem, ação da ficha do próprio jogador, troca o tamanho junto com o campo "forma")
+      if (data) {
+        const formaMudou = JSON.stringify(data.forma ?? null) !== JSON.stringify(old.forma ?? null);
+        for (const k of TOKEN_SO_MESTRE) if (!(formaMudou && (k === 'tam' || k === 'size')) && JSON.stringify(data[k] ?? null) !== JSON.stringify(old[k] ?? null)) deny();
+      }
       // trocar a ficha ligada: só para nenhuma ou para uma ficha minha
       if (data && (data.sheetId ?? null) !== (old.sheetId ?? null) && data.sheetId && String(t.docs.get('sheets/' + data.sheetId)?.data?.owner) !== me) deny();
       return;
@@ -798,7 +1111,9 @@ function rpgCheck(t, conn, path, old, data) {
       if (!old && data) { data.by = me; data.secret = true; sealTableRoll(conn.uid, data); return; }
       if (data) deny(); return;
     case 'sheets':
-      if (master) return;
+      // "Mestre pode editar fichas" desligado: o mestre só mexe nas fichas dele (as dos jogadores ficam só com o dono)
+      if (master) { if (t.mestreEdita === false && old && String(old.owner) !== me) deny(); return; }
+      if (!old && data?.hidden && data.owner === me && rpgBastidor(t, conn)) return; // co-mestre: "Usar" da biblioteca cria ficha oculta
       if (!old) { if (!data || data.owner !== me || data.hidden) deny(); return; }
       if (old.owner !== me) deny();
       if (data && (data.owner !== old.owner || !!data.hidden !== !!old.hidden)) deny();
@@ -855,9 +1170,16 @@ function rpgBroadcast(t, changes, from, tag) {
     let base = changes;
     if ((fogMudou || visMudou) && !rpgMaster(t, c)) {
       const vistos = new Set(changes.map((ch) => ch.path)); base = [...changes];
-      for (const [p, x] of t.docs) if ((p.startsWith('tokens/') || (fogMudou && p.startsWith('drawings/'))) && !vistos.has(p)) base.push({ path: p, data: x.data, v: x.v });
+      for (const [p, x] of t.docs) if ((p.startsWith('tokens/') || (fogMudou && p.startsWith('drawings/'))) && !vistos.has(p)) base.push({ path: p, data: x.data, v: x.v, antes: x.data });
     }
-    const list = base.map((ch) => (rpgCanRead(t, c, ch.path, ch.data) ? { ...ch, data: dadoParaQuem(t, c, ch.path, ch.data) } : { path: ch.path, data: null, v: ch.v }));
+    // rastro: o que já era escondido (token oculto, ficha oculta, modelo) e continua assim não manda nem o caminho a quem não lê
+    const oculto = (d) => !!d && (d.hidden === true || !!d.modelo);
+    base = base.filter((ch) => { const doc = ch.data || ch.antes; return !(oculto(doc) && (!ch.antes || oculto(ch.antes)) && !rpgCanRead(t, c, ch.path, doc)); });
+    if (!base.length) continue;
+    // rastro: o que é só do mestre (Bastidores, rolagem secreta, rolagem de conversa restrita) não manda nem o caminho ao jogador
+    const SO_MESTRE = (p) => ['mestre', 'secretRolls', 'rolls'].includes(String(p).split('/')[0]);
+    const list = base.filter((ch) => rpgMaster(t, c) || !SO_MESTRE(ch.path) || rpgCanRead(t, c, ch.path, ch.data)).map(({ antes: _a, ...ch }) => (rpgCanRead(t, c, ch.path, ch.data) ? { ...ch, data: dadoParaQuem(t, c, ch.path, ch.data) } : { path: ch.path, data: null, v: ch.v }));
+    if (!list.length) continue;
     send(c, { t: 'ev', ev: 'rpg', d: { cid: t.cid, changes: list, ...(c === from ? { tag } : {}) } });
   }
 }
@@ -984,12 +1306,45 @@ function rollNow(conn, d) {
   } catch (e) { if (e instanceof UserError) throw e; fail(e.message); }
 }
 
+// quantos dados uma expressão já conferida pelo motor rola ("3#2d6, 1d20" = 7)
+function totalDeDados(expr) {
+  return String(expr).split(',').reduce((soma, parte) => {
+    const rep = Number(/^\s*(\d+)\s*#/.exec(parte)?.[1] || 1);
+    return soma + rep * [...parte.matchAll(/(\d*)d(?:\d+|%)(?:(?:kh|kl|dh|dl|k|d)\d+)?/gi)].reduce((s, m) => s + Number(m[1] || 1), 0);
+  }, 0);
+}
+// Rolagem feita no chat também entra na aba Rolagens da mesa. Se a mensagem não é de todos (canal privado, sussurro,
+// canal restrito), a rolagem leva a lista de quem pode ver ("para") e o rpgCanRead não a entrega a mais ninguém.
+async function rolagemNaAba(conn, messageId) {
+  const row = await SQL.message.get(messageId);
+  let gid, para = parseVis(row), canal = null;
+  if (row.whisper_id) gid = (await q('SELECT guild_id FROM whispers WHERE id = ?').get(row.whisper_id))?.guild_id;
+  else { canal = await SQL.channel.get(row.channel_id); gid = canal?.guild_id; }
+  if (!gid) return; // conversa entre amigos: não tem mesa
+  const g = await SQL.guild.get(gid);
+  if (!para && canal && chanRoles(canal)) para = [...memberCache.get(gid)].filter((u) => canSeeChannelSync(g, canal, u));
+  const r = JSON.parse(row.meta).roll, eu = await SQL.userById.get(conn.uid);
+  const data = {
+    by: String(conn.uid), player: eu.display, who: eu.display, color: eu.color, label: r.label || '',
+    expr: r.expr, total: r.total, detail: r.detail, nat: r.nat ?? null, multi: r.multi ? r.multi.map((x) => ({ expr: r.expr, total: x.total, detail: x.detail, nat: x.nat ?? null })) : null,
+    crit: r.nat === 20, fumble: r.nat === 1, secret: false, srv: true, n: row.ts, ts: row.ts, ...(para ? { para } : {}),
+  };
+  for (const c of (await SQL.channelsOf.all(gid)).filter((x) => x.type === 'rpg')) {
+    let t;
+    try { t = await rpgTable(conn, c.id); } catch (e) { if (e instanceof UserError) continue; throw e; } // mesa que a pessoa não vê
+    const path = 'rolls/chat' + messageId;
+    t.docs.set(path, { data, v: 1 }); t.dirty.add(path);
+    rpgBroadcast(t, [{ path, data, v: 1 }]);
+  }
+}
+
 const RPG_OPS = {
   // rolagem pedida pela mesa (mesmo motor, rolado aqui)
   async rpgRoll(conn, d) { await rpgTable(conn, d.channelId); return rollFor(conn, d); },
   async rpgSub(conn, d) {
     const t = await rpgTable(conn, d.channelId);
     t.subs.add(conn); (conn.rpg ||= new Set()).add(t.cid);
+    const vaga = assentosAuto(t); if (vaga) rpgBroadcast(t, [vaga]);
     rpgPrune(t, 'rolls', 150); rpgPrune(t, 'secretRolls', 80);
     const docs = [];
     for (const [path, x] of t.docs) if (rpgCanRead(t, conn, path, x.data)) docs.push({ path, data: dadoParaQuem(t, conn, path, x.data), v: x.v });
@@ -997,7 +1352,10 @@ const RPG_OPS = {
   },
   async rpgUnsub(conn, d) {
     const t = rpgTables.get(Number(d.channelId));
-    if (t) { t.subs.delete(conn); conn.rpg?.delete(t.cid); }
+    if (t) {
+      t.subs.delete(conn); conn.rpg?.delete(t.cid);
+      if (![...t.subs].some((c) => c.uid === conn.uid)) { const vaga = assentosAuto(t, conn.uid); if (vaga) rpgBroadcast(t, [vaga]); }
+    }
     return {};
   },
   async rpgWrite(conn, d) {
@@ -1037,10 +1395,20 @@ const RPG_OPS = {
       if (path.startsWith('tokens/') || path.startsWith('state/')) t.visV = (t.visV || 0) + 1; // L39: a cena de luz do jogador muda
       if (data) t.docs.set(path, { data, v }); else t.docs.delete(path);
       t.dirty.add(path);
-      changes.push({ path, data, v });
+      changes.push({ path, data, v, antes: cur ? cur.data : null });
     }
+    if (changes.some((c) => c.path === 'state/mesa')) { const p = podarAssentos(t); if (p) changes.push(p); }
+    if (changes.some((c) => c.path === 'state/mesa' || c.path === 'state/assentos')) { const p = assentosAuto(t); if (p) changes.push(p); }
     const all = [...changes, ...live];
     if (all.length) rpgBroadcast(t, all, conn, d.tag);
+    // personagem novo (ou com nome novo): o canal privado do dono nasce ou troca de nome
+    for (const c of changes) {
+      if (!c.data || c.data.modelo || !/^sheets\/[\w-]+$/.test(c.path) || !c.data.owner) continue; // NPC da biblioteca não é personagem de ninguém
+      const nm = String(c.data.f?.['NOME DO PERSONAGEM'] || '').trim(), k = t.gid + ':' + c.path;
+      if (!nm || privSeen.get(k) === nm) continue;
+      privSeen.set(k, nm);
+      SQL.guild.get(t.gid).then((g) => ensurePrivado(g, Number(c.data.owner))).catch((e) => console.error('canal privado', e.message));
+    }
     return { ok: true, v: changes.map((c) => c.v) };
   },
   async rpgGet(conn, d) {
@@ -1064,13 +1432,83 @@ const RPG_OPS = {
 
 // ------------------------------------------------------------------ chat de RPG (Fase 9)
 const activities = new Map(); // userId -> "na mesa como Lexus"
-const SETTINGS_DEFAULT = { fileMaxMB: 2, totalMaxMB: 100, playerWhispers: true, mesaChat: null };
+const SETTINGS_DEFAULT = { fileMaxMB: 2, totalMaxMB: 100, playerWhispers: true, mesaChat: null, mestreEditaFichas: true, soundLimit: 10, soundWho: 'all', musicWho: 'all' };
+
+// ------------------------------------------------------------------ música da chamada (sem bot; o servidor guarda só link, título e quem pediu)
+// Cada pessoa toca o player oficial do YouTube no próprio app. O servidor só diz "toque este vídeo a partir do segundo X".
+const MUSICA = new Map(); // channelId -> { fila: [{ id, title, by }], atual, tocando, pos (s), at (ms do servidor) }
+const MUSICA_FILA_MAX = 50, MUSICA_RECENTES_MAX = 30, MUSICA_FAV_MAX = 100;
+function ytId(s) {
+  s = String(s || '').trim();
+  const m = s.match(/(?:youtu\.be\/|[?&]v=|\/embed\/|\/shorts\/|\/live\/)([\w-]{11})(?![\w-])/) || s.match(/^([\w-]{11})$/);
+  return m ? m[1] : null;
+}
+// confere no serviço público de incorporação do YouTube (grátis, sem chave): título e se o vídeo pode tocar fora do YouTube
+async function ytTitulo(id) {
+  if (process.env.CALLAPP_YT_FAKE) { // só nos testes automáticos (sem internet)
+    if (id.startsWith('BLOQUEADO')) fail('O dono deste vídeo não deixa ele tocar fora do YouTube. Escolha outro.');
+    return 'Vídeo ' + id;
+  }
+  const r = await fetch('https://www.youtube.com/oembed?format=json&url=' + encodeURIComponent('https://www.youtube.com/watch?v=' + id), { signal: AbortSignal.timeout(6000) }).catch(() => null);
+  if (!r) fail('Não consegui falar com o YouTube agora. Tente de novo daqui a pouco.');
+  if (r.status === 401 || r.status === 403) fail('O dono deste vídeo não deixa ele tocar fora do YouTube. Escolha outro.');
+  if (r.status === 404) fail('Não achei esse vídeo (foi apagado ou está privado).');
+  if (!r.ok) fail('O YouTube não respondeu direito. Tente de novo.');
+  const j = await r.json().catch(() => null);
+  return String(j?.title || 'Vídeo do YouTube').replace(/\s+/g, ' ').trim().slice(0, 120);
+}
+const musicaPos = (m) => (m.tocando ? m.pos + (now() - m.at) / 1000 : m.pos);
+const musicaPayload = (cid) => {
+  const m = MUSICA.get(cid);
+  return { channelId: cid, agora: now(), fila: m ? m.fila : [], atual: m ? m.atual : null, tocando: !!(m && m.tocando), pos: m ? m.pos : 0, at: m ? m.at : 0 };
+};
+function musicaEnviar(cid, ev = 'musica', d = musicaPayload(cid)) { for (const [uid, x] of voice) if (x.channelId === cid) toUser(uid, ev, d); }
+function musicaAvancar(m) { m.atual = m.fila.shift() || null; m.tocando = !!m.atual; m.pos = 0; m.at = now(); }
+async function musicaQuem(conn, controle) { // quem está numa chamada e pode mexer na música
+  const v = voice.get(conn.uid);
+  if (!v || v.conn !== conn) fail('Entre numa chamada para usar a música.');
+  const g = await SQL.guild.get(v.guildId);
+  if (controle) {
+    const perm = await perms(g, conn.uid);
+    if (conn.guest || ehEspectador(perm)) fail('Quem só assiste não pode mexer na música.');
+    await semCastigo(g.id, conn.uid);
+    if (settingsOf(g).musicWho === 'mestres' && g.owner_id !== conn.uid && !(perm & (P.RPG_MASTER | P.CO_MASTER | P.MANAGE_GUILD))) fail('Nesta campanha só o mestre mexe na música da chamada.');
+  }
+  return { v, g };
+}
+
+// ------------------------------------------------------------------ soundboard (sons da chamada)
+const SOUND_MAX_MS = 5000, SOUND_TOTAL_MAX = 150, SOUND_MAX_BYTES = 320000;
+// sons prontos: o próprio app gera em código (renderer/sons.js); aqui só vale a lista de nomes
+const SONS_PRONTOS = ['b:sino', 'b:passos', 'b:trovao', 'b:porta', 'b:moedas', 'b:fanfarra'];
+const soundsDe = (gid) => q('SELECT id, name, dur_ms, by_id FROM sounds WHERE guild_id = ? ORDER BY name').all(gid);
+// lê o cabeçalho de um WAV (data:audio/wav;base64,...) e devolve a duração em ms; recusa o que não for WAV ou for grande demais
+function wavDuracaoMs(data) {
+  const m = /^data:audio\/(?:x-)?wav;base64,([A-Za-z0-9+/=]+)$/.exec(String(data || ''));
+  if (!m) fail('O som precisa ser um áudio (mp3, wav ou ogg); o app converte antes de enviar.');
+  const b = Buffer.from(m[1], 'base64');
+  if (b.length > SOUND_MAX_BYTES) fail('Esse som é pesado demais. Use um som de até 5 segundos.');
+  if (b.length < 44 || b.toString('ascii', 0, 4) !== 'RIFF' || b.toString('ascii', 8, 12) !== 'WAVE') fail('O arquivo de som não é válido.');
+  let pos = 12, byteRate = 0, bytes = -1;
+  while (pos + 8 <= b.length) {
+    const id = b.toString('ascii', pos, pos + 4), size = b.readUInt32LE(pos + 4);
+    if (id === 'fmt ' && pos + 20 <= b.length) { if (b.readUInt16LE(pos + 8) !== 1) fail('O arquivo de som não é válido.'); byteRate = b.readUInt32LE(pos + 16); }
+    if (id === 'data') { bytes = Math.min(size, b.length - pos - 8); break; }
+    pos += 8 + size + (size % 2);
+  }
+  if (!byteRate || bytes <= 0) fail('O arquivo de som não é válido.');
+  return Math.round((bytes / byteRate) * 1000);
+}
 function settingsOf(g) { try { return { ...SETTINGS_DEFAULT, ...JSON.parse(g.settings || '{}') }; } catch { return { ...SETTINGS_DEFAULT }; } }
 function cleanSettings(s) {
   const o = {};
   if (s.fileMaxMB != null) o.fileMaxMB = Math.max(1, Math.min(8, Math.round(+s.fileMaxMB || 2)));
   if (s.totalMaxMB != null) o.totalMaxMB = Math.max(10, Math.min(1000, Math.round(+s.totalMaxMB || 100)));
   if (s.playerWhispers != null) o.playerWhispers = !!s.playerWhispers;
+  if (s.mestreEditaFichas != null) o.mestreEditaFichas = !!s.mestreEditaFichas; // "Mestre pode editar fichas" (padrão: ligada)
+  if (s.soundLimit != null) o.soundLimit = Math.max(1, Math.min(30, Math.round(+s.soundLimit || 10))); // sons por pessoa (padrão 10)
+  if (s.soundWho != null) o.soundWho = s.soundWho === 'mestres' ? 'mestres' : 'all'; // quem toca na chamada (padrão: todos)
+  if (s.musicWho != null) o.musicWho = s.musicWho === 'mestres' ? 'mestres' : 'all'; // quem põe, pausa e pula música (padrão: todos)
   if (s.mesaChat !== undefined) o.mesaChat = s.mesaChat == null ? null : Number(s.mesaChat) || null;
   if (s.welcome !== undefined) o.welcome = String(s.welcome || '').trim().slice(0, 1500) || null; // boas-vindas de quem entra pelo convite
   return o;
@@ -1096,7 +1534,7 @@ async function webhookEnviar(g, tipo, conteudo, forcar) {
   if (espera > 0) await new Promise((r) => setTimeout(r, Math.min(espera, 60000)));
   try {
     const r = await fetch(w.url, { method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(8000),
-      body: JSON.stringify({ username: ('CallApp · ' + g.name).slice(0, 80), content: textoDiscord(conteudo), allowed_mentions: { parse: [] } }) });
+      body: JSON.stringify({ username: ('OtterQuest · ' + g.name).slice(0, 80), content: textoDiscord(conteudo), allowed_mentions: { parse: [] } }) });
     if (!r.ok) LOG('webhook', g.id, r.status);
     return r.ok;
   } catch (e) { LOG('webhook erro', g.id, e.message); return false; }
@@ -1120,7 +1558,44 @@ async function narraAnunciar(g, cid) {
     if (JSON.stringify(v.state) !== antes) await toGuild(g.id, 'voice', { userId: uid, guildId: g.id, channelId: cid, state: v.state });
   }
 }
-const FORUM_TAGS = ['Sessão', 'NPC', 'Lugar', 'Item', 'Regra da casa', 'Lore'];
+// Transmissão de tela na mesa (só vale com o TABULEIRO LIGADO): só UMA pessoa por vez. O mestre começa direto;
+// o jogador pede, e só pode transmitir depois que o mestre aceitar. Vale aqui no servidor: mexer nos dados não adianta.
+const TRANSM = new Map(); // channelId -> { uid, ativo, desde, pedidos: Map(uid -> quando pediu) }
+const TRANSM_PREPARO = 90000; // aceitou mas não começou: a vaga da transmissão volta a ficar livre
+async function tabuleiroLigado(cid) {
+  const t = rpgTables.get(cid);
+  if (t && t.docs.size) return !!t.docs.get('state/mesa')?.data?.on;
+  try { const r = await q("SELECT data FROM rpg_docs WHERE channel_id = ? AND path = 'state/mesa'").get(cid); return !!(r && JSON.parse(r.data).on); } catch { return false; }
+}
+function transmDe(cid) {
+  let x = TRANSM.get(cid);
+  if (!x) { x = { uid: null, ativo: false, desde: 0, pedidos: new Map() }; TRANSM.set(cid, x); }
+  if (x.uid != null && !x.ativo && Date.now() - x.desde > TRANSM_PREPARO) x.uid = null;
+  return x;
+}
+const transmPayload = (cid, mestre) => { const x = transmDe(cid); return { channelId: cid, uid: x.uid, ativo: x.ativo, pedidos: mestre ? [...x.pedidos.keys()] : [] }; };
+async function transmAnunciar(g, cid) {
+  for (const [uid, v] of voice) if (v.channelId === cid) toUser(uid, 'transmissao', transmPayload(cid, await mestreOuCo(g, uid)));
+}
+// aplica a regra no estado que a pessoa mandou; devolve true se mudou quem transmite
+async function travarTransm(g, cid, uid, state) {
+  if (!(await tabuleiroLigado(cid))) { const tinha = TRANSM.delete(cid); return tinha; }
+  const t = transmDe(cid), antes = t.uid + ':' + t.ativo;
+  if (state.streams.screen) {
+    if (t.uid === uid) t.ativo = true;
+    else if (t.uid == null && (await mestreOuCo(g, uid))) { Object.assign(t, { uid, ativo: true, desde: Date.now() }); t.pedidos.delete(uid); }
+    else state.streams.screen = null; // já há outra transmissão, ou o jogador não foi aceito
+  } else if (t.uid === uid && t.ativo) { t.uid = null; t.ativo = false; }
+  return antes !== t.uid + ':' + t.ativo;
+}
+async function transmSaiu(uid, v) {
+  const t = TRANSM.get(v.channelId); if (!t) return;
+  const tinha = t.pedidos.delete(uid) || t.uid === uid;
+  if (t.uid === uid) { t.uid = null; t.ativo = false; }
+  if (![...voice.values()].some((x) => x.channelId === v.channelId)) { TRANSM.delete(v.channelId); return; }
+  if (tinha) await transmAnunciar(await SQL.guild.get(v.guildId), v.channelId);
+}
+const FORUM_TAGS = ['Sessão','NPC', 'Lugar', 'Item', 'Regra da casa', 'Lore'];
 const MESA_AVISO = new Map(); // "mesa:<id>" -> quando avisou (aviso "o mestre abriu a mesa")
 // mensagens diretas (fora das campanhas) usam a tabela de sussurros com guild_id 0 e este "servidor" de mentira
 const DMG = Object.freeze({ id: 0, dm: true });
@@ -1141,14 +1616,14 @@ function msgOut(m, gid) {
 // ------------------------------------------------------------------ enquetes
 // poll = { q, opts[2..10], multi (várias respostas), hidden (resultado só quando encerrar), ends (ms ou null) }
 function cleanPoll(p) {
-  const qq = String(p?.q ?? '').trim().slice(0, 300);
+  const qq = String(p?.q ?? '').replace(/[<>]/g, '').trim().slice(0, 300);
   if (!qq) fail('Escreva a pergunta da enquete.');
-  const opts = (Array.isArray(p.opts) ? p.opts : []).map((o) => String(o ?? '').trim().slice(0, 100)).filter(Boolean);
+  const opts = (Array.isArray(p.opts) ? p.opts : []).map((o) => String(o ?? '').replace(/[<>]/g, '').trim().slice(0, 100)).filter(Boolean);
   if (new Set(opts.map((o) => o.toLowerCase())).size !== opts.length) fail('Há opções repetidas.');
-  if (opts.length < 2 || opts.length > 10) fail('A enquete precisa de 2 a 10 opções.');
+  if (opts.length < 2 || opts.length > 8) fail('A enquete precisa de 2 a 8 opções.');
   const h = Number(p.hours) || 0;
   if (h < 0 || h > 24 * 14) fail('A enquete dura no máximo 14 dias.');
-  return { q: qq, opts, multi: !!p.multi, hidden: !!p.hidden, ends: h ? now() + Math.round(h * 3600000) : null };
+  return { q: qq, opts, multi: !!p.multi, hidden: !!p.hidden, anon: !!p.anon, ends: h ? now() + Math.round(h * 3600000) : null };
 }
 const pollEnded = (poll) => !!poll.ends && now() >= poll.ends;
 async function pollMsg(conn, id) {
@@ -1165,11 +1640,12 @@ async function pollView(m, uid) {
   const rows = await q('SELECT user_id, opt FROM poll_votes WHERE message_id = ?').all(m.id);
   const ended = pollEnded(poll), visible = !poll.hidden || ended;
   const voters = new Set(rows.map((r) => r.user_id));
-  const out = { id: m.id, q: poll.q, opts: poll.opts, multi: poll.multi, hidden: poll.hidden, ends: poll.ends, ended, visible,
+  const out = { id: m.id, q: poll.q, opts: poll.opts, multi: poll.multi, hidden: poll.hidden, anon: !!poll.anon, ends: poll.ends, ended, visible,
     total: voters.size, mine: rows.filter((r) => r.user_id === uid).map((r) => r.opt), counts: null, who: null };
   if (visible) {
     out.counts = poll.opts.map((_, i) => rows.filter((r) => r.opt === i).length);
-    out.who = poll.opts.map((_, i) => rows.filter((r) => r.opt === i).map((r) => r.user_id));
+    // voto anônimo: os nomes nunca saem do servidor (nem para o mestre)
+    if (!poll.anon) out.who = poll.opts.map((_, i) => rows.filter((r) => r.opt === i).map((r) => r.user_id));
   }
   return out;
 }
@@ -1192,10 +1668,17 @@ async function withReactions(rows) {
 }
 async function needWhisper(conn, id) {
   const w = await q('SELECT * FROM whispers WHERE id = ?').get(Number(id));
+  if (w && w.priv_owner != null) { // canal privado: só o dono e o mestre
+    const g = await SQL.guild.get(w.guild_id);
+    if (!g || !(await isMember(g.id, conn.uid)) || !(await privAllowed(g, w, conn.uid))) fail('Sussurro não encontrado.');
+    return w;
+  }
   if (!w || !JSON.parse(w.users).includes(conn.uid) || (w.guild_id !== 0 && !(await isMember(w.guild_id, conn.uid)))) fail('Sussurro não encontrado.');
   return w;
 }
 async function guildOfMessage(conn, m) {
+  // Bastidores: para quem não é mestre, a mensagem simplesmente não existe (mesma resposta de um número inventado)
+  if (!m.whisper_id) { const pc = await chanPriv(m.channel_id); if (pc?.bastidores) { const g = await SQL.guild.get(pc.guild_id); await guildRoles(g.id); if (!canSeeChannelSync(g, pc, conn.uid)) fail('Mensagem não encontrada.'); } }
   if (m.whisper_id) { const w = await needWhisper(conn, m.whisper_id); return w.guild_id === 0 ? DMG : SQL.guild.get(w.guild_id); }
   return (await needChannel(conn, m.channel_id)).g;
 }
@@ -1285,6 +1768,37 @@ async function backupOf(gid, id) {
   return r.id;
 }
 
+// ------------------------------------------------------------------ caderno do jogador (Bloco 16)
+// Cada jogador tem páginas em cada campanha. Quem vê cada página é UMA regra só (nbVe), usada em toda resposta e todo aviso:
+//   'eu'     -> só o dono (nem o mestre, nem ninguém: o servidor não manda)
+//   'mestre' -> o dono e quem é mestre
+//   'grupo'  -> todos os membros da campanha
+const NB_KINDS = ['anot', 'teoria', 'livre'];
+const NB_VIS = ['eu', 'mestre', 'grupo'];
+const NB_ESTADOS = ['aberta', 'confirmada', 'errada'];
+const NB_BODY_MAX = 450000; // texto + imagens (as imagens ficam dentro da página, no banco)
+const NB_MAX_PAGINAS = 200;
+const nbVe = (row, uid, ehMestre) => row.owner_id === uid || (row.vis === 'grupo') || (row.vis === 'mestre' && !!ehMestre);
+const nbPlain = (html) => String(html || '').replace(/<img[^>]*>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
+const nbMetaTags = (r) => { try { return JSON.parse(r.tags || '[]'); } catch { return []; } };
+const nbMeta = (r) => ({ id: r.id, guildId: r.guild_id, owner: r.owner_id, kind: r.kind, title: r.title, vis: r.vis, state: r.state, pinned: !!r.pinned, tags: (() => { try { return JSON.parse(r.tags || '[]'); } catch { return []; } })(), created: r.created, updated: r.updated, from: r.src_name || null, plain: nbPlain(r.body).slice(0, 3000), hasImg: /<img/i.test(r.body || '') });
+const nbFull = (r) => ({ ...nbMeta(r), body: r.body || '' });
+// quem deve receber aviso de uma página com esta visibilidade
+async function nbAudiencia(g, owner, vis) {
+  if (vis === 'grupo') return [...(await memberSet(g.id))];
+  if (vis === 'mestre') return [...new Set([owner, ...(await mastersOf(g))])];
+  return [owner];
+}
+async function nbAvisar(g, antes, depois) {
+  // antes/depois: linha do banco (ou null). Quem passou a ver recebe a página; quem deixou de ver recebe só "removida".
+  const ref = depois || antes; if (!ref) return;
+  const quemAntes = new Set(antes ? await nbAudiencia(g, antes.owner_id, antes.vis) : []);
+  const quemDepois = new Set(depois ? await nbAudiencia(g, depois.owner_id, depois.vis) : []);
+  for (const u of quemDepois) toUser(u, 'notebook', { guildId: g.id, page: nbMeta(depois) });
+  for (const u of quemAntes) if (!quemDepois.has(u)) toUser(u, 'notebook', { guildId: g.id, removed: ref.id, owner: ref.owner_id });
+}
+const nbLimpaTags = (v) => [...new Set((Array.isArray(v) ? v : []).map((t) => String(t).toLowerCase().replace(/^#/, '').replace(/[^\p{L}\p{N}_-]/gu, '').slice(0, 30)).filter(Boolean))].slice(0, 20);
+
 // ------------------------------------------------------------------ operações
 const OPS = {
   ...RPG_OPS,
@@ -1370,7 +1884,7 @@ const OPS = {
     if (u.totp_on) fail('A verificação em duas etapas já está ligada.');
     const secret = TOTP.novoSegredo();
     await q('UPDATE users SET totp_secret = ? WHERE id = ?').run(secret, conn.uid);
-    return { secret: secret.match(/.{1,4}/g).join(' '), uri: `otpauth://totp/CallApp:${encodeURIComponent(u.username)}?secret=${secret}&issuer=CallApp` };
+    return { secret: secret.match(/.{1,4}/g).join(' '), uri: `otpauth://totp/OtterQuest:${encodeURIComponent(u.username)}?secret=${secret}&issuer=OtterQuest` };
   },
   async twofaEnable(conn, d) {
     rate(conn, 'auth', 8, 60000);
@@ -1482,6 +1996,14 @@ const OPS = {
     toUser(conn.uid, 'guildAdd', g);
     return g;
   },
+  // criar grupo: o padrão é "Campanha de RPG" (espaços, mesa, cargos Mestre/Jogador/Espectador; quem cria vira Mestre).
+  // modelo 'comum' = servidor comum (só #geral e uma voz). Sem modelo, ou com 'campanha', vem como campanha.
+  async createGroup(conn, d) {
+    const modelo = d.modelo == null || d.modelo === '' ? 'campanha' : String(d.modelo);
+    if (modelo === 'comum') return OPS.createGuild(conn, d);
+    if (modelo === 'campanha') return OPS.createCampaign(conn, { ...d, espacos: true });
+    fail('Esse modelo de grupo não existe.');
+  },
   // campanha: um servidor já com a mesa, a voz e os canais de uma mesa de RPG
   async createCampaign(conn, d) {
     if (conn.guest) fail('Quem entrou só para assistir não tem conta. Crie uma conta para isso.');
@@ -1498,6 +2020,13 @@ const OPS = {
       // cargo pronto: Co-mestre (escreve nos avisos, fixa, marca sessões; não tem os poderes de mestre da mesa)
       { sql: 'INSERT INTO roles (guild_id, name, color, perms, position, hoist, created) VALUES (?, ?, ?, ?, ?, ?, ?)', args: [gid, 'Co-mestre', '#1abc9c', P.CO_MASTER, 1, 1, now()] },
     ], 'write');
+    // cargos prontos Mestre, Jogador e Espectador; quem cria a campanha vira Mestre
+    const prontos = await garantirCargosProntos(gid);
+    await q('INSERT OR IGNORE INTO member_roles (guild_id, user_id, role_id) VALUES (?, ?, ?)').run(gid, conn.uid, prontos.Mestre);
+    roleCache.delete(Number(gid));
+    // o app pede o modelo de espaços (Taverna, Sessão, Campanha, Rolagem de dados, Informações); sem pedir, fica como antes
+    if (d.espacos) await aplicarModelo(await SQL.guild.get(gid), true);
+    await ensureBastidores(await SQL.guild.get(gid)); // Bastidores: só mestre e co-mestre (categoria secreta)
     memberCache.delete(gid);
     const g = await guildPayload(await SQL.guild.get(gid), conn.uid);
     toUser(conn.uid, 'guildAdd', g);
@@ -1516,9 +2045,16 @@ const OPS = {
     (await memberSet(inv.guild_id)).add(conn.uid);
     const u = await SQL.userById.get(conn.uid);
     if (inv.espectador) { await darEspectador(inv.guild_id, conn.uid); await toGuild(inv.guild_id, 'rolesUpdate', { guildId: inv.guild_id, roles: rolesPayload(await guildRoles(inv.guild_id)) }); }
+    else if (ehCampanha(await SQL.guild.get(inv.guild_id))) { // convite comum numa campanha: entra como Jogador
+      const prontos = await garantirCargosProntos(inv.guild_id);
+      await q('INSERT OR IGNORE INTO member_roles (guild_id, user_id, role_id) VALUES (?, ?, ?)').run(inv.guild_id, conn.uid, prontos.Jogador);
+      roleCache.delete(Number(inv.guild_id));
+      await toGuild(inv.guild_id, 'rolesUpdate', { guildId: inv.guild_id, roles: rolesPayload(await guildRoles(inv.guild_id)) });
+    }
     await toGuild(inv.guild_id, 'memberAdd', { guildId: inv.guild_id, member: { ...u, nick: null, roles: [...((await guildRoles(inv.guild_id)).mr.get(conn.uid) || [])], online: true } });
     const g = await guildPayload(await SQL.guild.get(inv.guild_id), conn.uid);
     toUser(conn.uid, 'guildAdd', g);
+    await ensurePrivado(await SQL.guild.get(inv.guild_id), conn.uid).catch((e) => console.error('canal privado', e.message)); // entrou na campanha: ganha o canal privado com o mestre
     return g;
   },
   async leaveGuild(conn, d) {
@@ -1657,6 +2193,9 @@ const OPS = {
     c.mr.set(uid, want);
     await toGuild(g.id, 'memberUpdate', { guildId: g.id, userId: uid, roles: [...want] });
     await refreshChannelsFor(g, [uid]); // canal privado: ganhou ou perdeu acesso
+    // virou mestre (vê os privados de todos) ou deixou de ser (vê só o seu): manda a lista certa
+    await ensurePrivado(g, uid).catch(() => {});
+    await refreshPrivFor(g, [...(await memberSet(g.id))]);
     return {};
   },
   // apelido só neste servidor (vazio = volta a usar o nome normal)
@@ -1744,21 +2283,21 @@ const OPS = {
     const w = { url, avisos: d.avisos !== false, sessoes: d.sessoes !== false, resumos: d.resumos !== false };
     await q('UPDATE guilds SET webhook = ? WHERE id = ?').run(JSON.stringify(w), g.id);
     if (d.teste || !antigo || antigo.url !== url) {
-      const ok = await webhookEnviar({ ...g, webhook: JSON.stringify(w) }, 'teste', '✅ CallApp ligado a este canal: avisos, sessões marcadas e resumos da campanha vão aparecer aqui.', true);
+      const ok = await webhookEnviar({ ...g, webhook: JSON.stringify(w) }, 'teste', '✅ OtterQuest ligado a este canal: avisos, sessões marcadas e resumos da campanha vão aparecer aqui.', true);
       if (!ok) fail('O Discord não aceitou o webhook. Confira o link (ele pode ter sido apagado no Discord).');
     }
     return { on: true, fim: url.slice(-4), avisos: w.avisos, sessoes: w.sessoes, resumos: w.resumos };
   },
   async agendaList(conn, d) {
     const g = await needGuild(conn, d.guildId);
-    return { items: await agendaItems(g.id), master: await isAgendaMaster(g, conn.uid) };
+    return { items: await agendaItems(g.id), past: await agendaPast(g.id), master: await isAgendaMaster(g, conn.uid) };
   },
   async agendaSave(conn, d) {
     rate(conn, 'agenda', 20, 60000);
     const g = await needGuild(conn, d.guildId);
     if (!(await isAgendaMaster(g, conn.uid))) fail('Só o mestre marca sessões.');
-    const title = String(d.title ?? '').trim().slice(0, 80);
-    const description = String(d.description ?? '').trim().slice(0, 1000) || null;
+    const title = String(d.title ?? '').replace(/[<>]/g, '').trim().slice(0, 80);
+    const description = String(d.description ?? '').replace(/[<>]/g, '').trim().slice(0, 1000) || null;
     const start = Math.round(Number(d.start));
     const repeat = d.repeat === 'semanal' ? 'semanal' : null;
     if (!title) fail('Dê um nome para a sessão.');
@@ -1791,6 +2330,7 @@ const OPS = {
     const a = await q('SELECT * FROM agenda WHERE id = ?').get(Number(d.id));
     if (!a) fail('Sessão não encontrada.');
     const g = await needGuild(conn, a.guild_id);
+    await semEspectador(g, conn.uid, 'responde presença');
     if (!['vou', 'talvez', 'nao'].includes(d.answer)) fail('Resposta inválida.');
     const occ = agendaOcc(a);
     if (occ == null) fail('Essa sessão já passou.');
@@ -1853,6 +2393,7 @@ const OPS = {
     try { stats = await BK.load(gid, s, conn.uid); }
     catch (e) { rpgEvict((await q('SELECT id FROM channels WHERE guild_id = ?').all(gid)).map((c) => c.id)); await deleteGuildAll(gid); throw e; }
     memberCache.delete(gid); roleCache.delete(gid);
+    await ensureBastidores(await SQL.guild.get(gid)); // backup antigo, sem Bastidores: cria
     const g = await guildPayload(await SQL.guild.get(gid), conn.uid);
     toUser(conn.uid, 'guildAdd', g);
     LOG('importCampaign', gid, stats);
@@ -1869,7 +2410,8 @@ const OPS = {
     const ids = [...(await memberSet(g.id))];
     await BK.wipeContent(g.id);
     const stats = await BK.load(g.id, s, conn.uid);
-    memberCache.delete(g.id); roleCache.delete(g.id);
+    memberCache.delete(g.id); roleCache.delete(g.id); privCache.clear();
+    await ensureBastidores(await SQL.guild.get(g.id)); // backup antigo, sem Bastidores: cria
     const fresh = await SQL.guild.get(g.id);
     await q('INSERT INTO modlog (guild_id, user_id, action, detail, ts) VALUES (?, ?, ?, ?, ?)').run(g.id, conn.uid, 'restore', JSON.stringify(stats), now());
     for (const uid of ids) { toUser(uid, 'guildRemove', { guildId: g.id }); toUser(uid, 'guildAdd', await guildPayload(fresh, uid)); }
@@ -1896,16 +2438,28 @@ const OPS = {
 
   async createChannel(conn, d) {
     const g = await needPerm(conn, d.guildId, P.MANAGE_CHANNELS);
-    const type = d.type === 'voice' ? 'voice' : d.type === 'rpg' ? 'rpg' : 'text';
+    let category = d.category ? String(d.category).trim().slice(0, 40) || null : null;
+    // dentro de Bastidores só o mestre cria, sempre canal de texto e já secreto; para os outros a categoria não existe
+    const secreto = category === CAT_BASTIDORES && veBastidores(g, conn.uid);
+    if (category === CAT_BASTIDORES && !secreto) category = null;
+    const type = secreto ? 'text' : d.type === 'voice' ? 'voice' : d.type === 'rpg' ? 'rpg' : 'text';
     let name = str(d.name, 1, 50, 'O nome do canal');
     if (type === 'text') name = name.toLowerCase().replace(/\s+/g, '-');
     const pos = (await SQL.maxPos.get(g.id)).p + 1;
     const id = (await SQL.insertChannel.run(g.id, name, type, pos, now())).lastInsertRowid;
     const media = type === 'text' && d.media ? 1 : null, forum = type === 'text' && d.forum ? 1 : null;
     // criado pelo "+" de uma categoria: já entra nela
-    const category = d.category ? String(d.category).trim().slice(0, 40) || null : null;
     if (media || category || forum) await q('UPDATE channels SET media = ?, category = ?, forum = ? WHERE id = ?').run(media, category, forum, id);
     const ch = { id, guild_id: g.id, name, type, position: pos, media, category, forum };
+    if (secreto) {
+      await q('UPDATE channels SET bastidores = 1 WHERE id = ?').run(id); privCache.delete(Number(id));
+      ch.bastidores = 1;
+      await toVisible(g.id, await channelAudience(id), 'channelAdd', ch); return ch;
+    }
+    // criado dentro de um espaço: herda quem vê o espaço e o modo lento dele
+    const esp = d.space ? espacosDe(g).find((e) => e.id === d.space) : null;
+    if (esp) await colocarNoEspaco(g, ch, esp);
+    if (ch.allow_roles) { await toVisible(g.id, await channelAudience(id), 'channelAdd', ch); return ch; }
     await toGuild(g.id, 'channelAdd', ch);
     return ch;
   },
@@ -1922,18 +2476,22 @@ const OPS = {
     const { c, g } = await needChannel(conn, d.channelId);
     if (!((await perms(g, conn.uid)) & P.MANAGE_CHANNELS)) fail('Você não tem permissão para mexer nos canais.');
     for (const [uid, v] of [...voice]) if (v.channelId === c.id) await kickFromVoice(uid);
+    const quemVia = c.bastidores ? await channelAudience(c.id) : null;
     rpgTables.delete(c.id);
     await deleteChannelAll(c.id);
     privCache.delete(c.id);
-    await toGuild(g.id, 'channelRemove', { id: c.id, guild_id: g.id });
+    if (quemVia) await toVisible(g.id, quemVia, 'channelRemove', { id: c.id, guild_id: g.id });
+    else await toGuild(g.id, 'channelRemove', { id: c.id, guild_id: g.id });
     return {};
   },
 
   // ---------------------------------------------------------------- mensagens (Fase 9)
   async history(conn, d) {
     let rows;
-    if (d.whisperId != null) { const w = await needWhisper(conn, d.whisperId); rows = await SQL.whisperHistory.all(w.id, Number(d.before) || Number.MAX_SAFE_INTEGER); }
-    else {
+    if (d.whisperId != null) {
+      const w = await needWhisper(conn, d.whisperId); rows = await SQL.whisperHistory.all(w.id, Number(d.before) || Number.MAX_SAFE_INTEGER);
+      if (w.priv_owner != null) return withReactions(rows.reverse()); // canal privado: quem chegou aqui já pode ler tudo (mestre novo também)
+    } else {
       const { c } = await needChannel(conn, d.channelId);
       if (c.type !== 'text') fail('Esse canal não é de texto.');
       rows = await SQL.history.all(c.id, Number(d.before) || Number.MAX_SAFE_INTEGER);
@@ -1952,7 +2510,8 @@ const OPS = {
     let g, cid = 0, wid = null, vis = null, c = null;
     if (d.whisperId != null) {
       const w = await needWhisper(conn, d.whisperId);
-      g = w.guild_id === 0 ? DMG : await SQL.guild.get(w.guild_id); wid = w.id; vis = JSON.parse(w.users);
+      g = w.guild_id === 0 ? DMG : await SQL.guild.get(w.guild_id); wid = w.id;
+      vis = w.priv_owner != null ? await privUsers(g, w) : JSON.parse(w.users);
     } else {
       ({ c, g } = await needChannel(conn, d.channelId));
       if (c.type !== 'text') fail('Esse canal não é de texto.');
@@ -2003,7 +2562,8 @@ const OPS = {
       vis = [...new Set([conn.uid, ...(await mastersOf(g))])];
       meta.secret = true;
     }
-    const mentions = g.dm ? [] : await findMentions(g, content);
+    // menção só vale para quem pode ver a mensagem (canal restrito, canal privado, sussurro e rolagem secreta não vazam)
+    const mentions = g.dm ? [] : (await findMentions(g, content)).filter((u) => (!vis || vis.includes(u)) && (!c || canSeeChannelSync(g, c, u)));
     if (mentions.length) meta.mentions = mentions;
     // resposta num tópico: a mensagem de origem é do mesmo canal, visível e não é ela mesma de um tópico
     let threadOf = null, parent = null;
@@ -2094,6 +2654,7 @@ const OPS = {
   async pollVote(conn, d) {
     rate(conn, 'poll', 20, 10000);
     const { m, g, poll } = await pollMsg(conn, d.messageId);
+    await semEspectador(g, conn.uid, 'vota');
     if (pollEnded(poll)) fail('Essa enquete já foi encerrada.');
     let opts = [...new Set((Array.isArray(d.opts) ? d.opts : []).map(Number))].filter((i) => Number.isInteger(i) && i >= 0 && i < poll.opts.length);
     if (!poll.multi) opts = opts.slice(0, 1);
@@ -2165,12 +2726,21 @@ const OPS = {
     const users = [...new Set([conn.uid, ...(Array.isArray(d.userIds) ? d.userIds : []).map(Number)])].filter((u) => ms.has(u)).sort((a, b) => a - b);
     if (users.length < 2) fail('Escolha com quem sussurrar.');
     if (users.length > 10) fail('Gente demais num sussurro.');
+    // mestre + um jogador (ou o jogador + o mestre): o sussurro vai para o canal privado do jogador
+    if (users.length === 2 && ehCampanha(g)) {
+      const mestres = new Set(await mastersOf(g));
+      const jog = users.filter((u) => !mestres.has(u));
+      if (jog.length === 1 && users.some((u) => mestres.has(u))) {
+        const w = await ensurePrivado(g, jog[0], false);
+        if (w) { const out = await privPayload(g, w); for (const u of out.users) toUser(u, 'whisper', out); return out; }
+      }
+    }
     if (!settingsOf(g).playerWhispers) {
       const masters = new Set(await mastersOf(g));
       if (!users.some((u) => masters.has(u))) fail('O mestre desligou os sussurros entre jogadores. Sussurre para o mestre.');
     }
     const key = JSON.stringify(users);
-    let w = await q('SELECT * FROM whispers WHERE guild_id = ? AND users = ?').get(g.id, key);
+    let w = await q('SELECT * FROM whispers WHERE guild_id = ? AND users = ? AND priv_owner IS NULL').get(g.id, key);
     if (!w) {
       const id = (await q('INSERT INTO whispers (guild_id, users, created) VALUES (?, ?, ?)').run(g.id, key, now())).lastInsertRowid;
       w = { id, guild_id: g.id, users: key };
@@ -2182,8 +2752,129 @@ const OPS = {
   async whispers(conn, d) {
     if (Number(d.guildId) === 0) return OPS.dms(conn);
     const g = await needGuild(conn, d.guildId);
-    const rows = await q('SELECT * FROM whispers WHERE guild_id = ?').all(g.id);
-    return rows.map((w) => ({ id: w.id, guild_id: g.id, users: JSON.parse(w.users) })).filter((w) => w.users.includes(conn.uid));
+    await ensurePrivado(g, conn.uid, false).catch(() => {}); // jogador sem canal privado (campanha antiga): cria agora
+    const rows = await q('SELECT * FROM whispers WHERE guild_id = ? AND priv_owner IS NULL').all(g.id);
+    const comuns = rows.map((w) => ({ id: w.id, guild_id: g.id, users: JSON.parse(w.users) })).filter((w) => w.users.includes(conn.uid));
+    return [...(await privListaPara(g, conn.uid)), ...comuns];
+  },
+  // ---------- caderno do jogador (Bloco 16)
+  async notebookList(conn, d) {
+    const g = await needGuild(conn, d.guildId);
+    if (!ehCampanha(g)) return { pages: [], master: false };
+    const eu = conn.uid, mestre = await isMaster(g, eu);
+    let rows;
+    if (d.of === 'grupo') rows = await q("SELECT * FROM notebook WHERE guild_id = ? AND owner_id <> ? AND vis = 'grupo' ORDER BY updated DESC").all(g.id, eu);
+    else {
+      const dono = d.of == null || Number(d.of) === eu ? eu : Number(d.of);
+      rows = await q('SELECT * FROM notebook WHERE guild_id = ? AND owner_id = ? ORDER BY updated DESC').all(g.id, dono);
+    }
+    return { pages: rows.filter((r) => nbVe(r, eu, mestre)).map(nbMeta), master: mestre };
+  },
+  async notebookGet(conn, d) {
+    const r = await q('SELECT * FROM notebook WHERE id = ?').get(Number(d.id));
+    const g = r && (await SQL.guild.get(r.guild_id));
+    // página que a pessoa não pode ver responde igual a página que não existe
+    if (!r || !g || !(await isMember(g.id, conn.uid)) || !nbVe(r, conn.uid, await isMaster(g, conn.uid))) fail('Página não encontrada.');
+    return nbFull(r);
+  },
+  async notebookSave(conn, d) {
+    rate(conn, 'caderno', 60, 60000);
+    const g = await needGuild(conn, d.guildId);
+    if (!ehCampanha(g)) fail('O caderno existe só em campanhas.');
+    if (ehEspectador(await perms(g, conn.uid))) fail('Quem só assiste não tem caderno.');
+    const antes = d.id != null ? await q('SELECT * FROM notebook WHERE id = ?').get(Number(d.id)) : null;
+    if (d.id != null && (!antes || antes.guild_id !== g.id || antes.owner_id !== conn.uid)) fail('Página não encontrada.'); // só o dono edita
+    const tem = (k) => d[k] !== undefined;
+    const kind = antes ? antes.kind : String(d.kind || '');
+    if (!NB_KINDS.includes(kind)) fail('Tipo de página inválido.');
+    const padraoVis = 'eu'; // anotações, teorias e páginas livres: "Só eu" por padrão
+    const vis = tem('vis') ? String(d.vis) : antes ? antes.vis : padraoVis;
+    if (!NB_VIS.includes(vis)) fail('Escolha quem pode ver a página.');
+    const title = tem('title') ? String(d.title ?? '').trim().slice(0, 120) : antes ? antes.title : '';
+    const body = tem('body') ? String(d.body ?? '') : antes ? antes.body || '' : '';
+    if (body.length > NB_BODY_MAX) fail('A página ficou grande demais (muitas imagens). Tire alguma imagem.');
+    const state = kind === 'teoria' ? (tem('state') ? String(d.state) : antes?.state || 'aberta') : null;
+    if (state && !NB_ESTADOS.includes(state)) fail('Estado de teoria inválido.');
+    const tags = JSON.stringify(nbLimpaTags(tem('tags') ? d.tags : antes ? JSON.parse(antes.tags || '[]') : []));
+    const pinned = tem('pinned') ? (d.pinned ? 1 : 0) : antes ? antes.pinned || 0 : 0;
+    const src = tem('from') ? String(d.from || '').slice(0, 60) || null : antes ? antes.src_name : null;
+    let id;
+    if (antes) {
+      await q('UPDATE notebook SET title = ?, body = ?, vis = ?, state = ?, tags = ?, pinned = ?, src_name = ?, updated = ? WHERE id = ?').run(title, body, vis, state, tags, pinned, src, now(), antes.id);
+      id = antes.id;
+    } else {
+      if ((await q('SELECT COUNT(*) AS n FROM notebook WHERE guild_id = ? AND owner_id = ?').get(g.id, conn.uid)).n >= NB_MAX_PAGINAS) fail('Você já tem páginas demais neste caderno. Apague as que não usa.');
+      id = (await q('INSERT INTO notebook (guild_id, owner_id, kind, title, body, vis, state, tags, pinned, src_name, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(g.id, conn.uid, kind, title, body, vis, state, tags, pinned, src, now(), now())).lastInsertRowid;
+    }
+    const depois = await q('SELECT * FROM notebook WHERE id = ?').get(id);
+    await nbAvisar(g, antes, depois);
+    return nbFull(depois);
+  },
+  async notebookDelete(conn, d) {
+    const r = await q('SELECT * FROM notebook WHERE id = ?').get(Number(d.id));
+    if (!r || r.owner_id !== conn.uid) fail('Página não encontrada.');
+    const g = await needGuild(conn, r.guild_id);
+    await q('DELETE FROM notebook WHERE id = ?').run(r.id);
+    await nbAvisar(g, r, null);
+    return {};
+  },
+  // backup do caderno SÓ do próprio jogador: o servidor usa sempre quem está conectado como dono (nunca aceita "de quem").
+  // Leva todas as páginas dele nesta campanha (inclusive "Só eu"), com as imagens como arquivos dentro do .zip.
+  async notebookExport(conn, d) {
+    rate(conn, 'cadernoZip', 6, 600000);
+    const g = await needGuild(conn, d.guildId);
+    if (!ehCampanha(g)) fail('O caderno existe só em campanhas.');
+    const rows = await q('SELECT * FROM notebook WHERE guild_id = ? AND owner_id = ? ORDER BY created ASC, id ASC').all(g.id, conn.uid);
+    const files = [], pages = [];
+    for (const r of rows) {
+      const body = String(r.body || '').replace(/(src=")data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)(")/gi, (_m, a, mime, b64, c) => {
+        const ext = (mime.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '').slice(0, 5) || 'png';
+        const nome = `imagens/${files.length + 1}.${ext}`;
+        files.push({ name: nome, data: Buffer.from(b64, 'base64') });
+        return `${a}${nome}${c}`;
+      });
+      pages.push({ kind: r.kind, title: r.title || '', body, vis: r.vis, state: r.state || null, tags: nbMetaTags(r), pinned: !!r.pinned, from: r.src_name || null, created: r.created, updated: r.updated });
+    }
+    const manifest = { app: 'OtterQuest', tipo: 'caderno', versao: 1, campanha: g.name, feito: now(), paginas: pages };
+    const zip = zipWrite([{ name: 'caderno.json', data: JSON.stringify(manifest) }, ...files]);
+    const nome = g.name.replace(/[\\/:*?"<>|]+/g, '').trim().slice(0, 40) || 'campanha';
+    return { name: `Meu caderno - ${nome} ${new Date().toISOString().slice(0, 10)}.zip`, b64: zip.toString('base64'), count: pages.length };
+  },
+  // importar: recria as páginas no caderno de QUEM PEDIU (nada é apagado; mesmo título vira cópia "(importada)")
+  async notebookImport(conn, d) {
+    rate(conn, 'cadernoZip', 6, 600000);
+    const g = await needGuild(conn, d.guildId);
+    if (!ehCampanha(g)) fail('O caderno existe só em campanhas.');
+    if (ehEspectador(await perms(g, conn.uid))) fail('Quem só assiste não tem caderno.');
+    let arq;
+    try { arq = zipRead(takeUpload(conn, d.uploadId), 100 * 1024 * 1024); } catch (e) { fail(e.message); }
+    let m;
+    try { m = JSON.parse((arq['caderno.json'] || Buffer.alloc(0)).toString('utf8')); } catch { m = null; }
+    if (!m || m.tipo !== 'caderno' || !Array.isArray(m.paginas)) fail('Este .zip não é um backup de caderno.');
+    const tem = (await q('SELECT title FROM notebook WHERE guild_id = ? AND owner_id = ?').all(g.id, conn.uid));
+    const titulos = new Set(tem.map((r) => String(r.title || '').trim().toLowerCase()));
+    let total = tem.length, criadas = 0, puladas = 0;
+    for (const p of m.paginas) {
+      if (total >= NB_MAX_PAGINAS) { puladas++; continue; }
+      const kind = NB_KINDS.includes(p?.kind) ? p.kind : 'livre';
+      const vis = NB_VIS.includes(p?.vis) ? p.vis : 'eu';
+      let title = String(p?.title ?? '').trim().slice(0, 120);
+      if (titulos.has(title.toLowerCase())) title = (title.slice(0, 120 - 12) + ' (importada)').trim();
+      titulos.add(title.toLowerCase());
+      let body = String(p?.body ?? '').replace(/(src=")(imagens\/[A-Za-z0-9._-]+)(")/g, (x, a, nome, c) => {
+        const f = arq[nome]; if (!f) return x;
+        const ext = nome.split('.').pop().toLowerCase(); const mime = { jpg: 'jpeg', svg: 'svg+xml' }[ext] || ext;
+        return `${a}data:image/${mime};base64,${f.toString('base64')}${c}`;
+      });
+      if (body.length > NB_BODY_MAX) { puladas++; continue; }
+      const state = kind === 'teoria' ? (NB_ESTADOS.includes(p?.state) ? p.state : 'aberta') : null;
+      const tags = JSON.stringify(nbLimpaTags(Array.isArray(p?.tags) ? p.tags : []));
+      const src = p?.from ? String(p.from).slice(0, 60) : null;
+      const id = (await q('INSERT INTO notebook (guild_id, owner_id, kind, title, body, vis, state, tags, pinned, src_name, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(g.id, conn.uid, kind, title, body, vis, state, tags, p?.pinned ? 1 : 0, src, now(), now())).lastInsertRowid;
+      await nbAvisar(g, null, await q('SELECT * FROM notebook WHERE id = ?').get(id));
+      total++; criadas++;
+    }
+    return { criadas, puladas };
   },
   // ---------- emojis da campanha: :nome: no texto vira a imagem (até 50, imagem pequena)
   async emojiAdd(conn, d) {
@@ -2206,6 +2897,142 @@ const OPS = {
     const emojis = await q('SELECT id, name, data FROM emojis WHERE guild_id = ? ORDER BY name').all(g.id);
     await toGuild(g.id, 'emojis', { guildId: g.id, emojis });
     return { emojis };
+  },
+  // ---------- soundboard da chamada: sons curtos (até 5 s) guardados no BANCO, nunca no disco
+  async soundList(conn, d) {
+    const g = await needGuild(conn, d.guildId);
+    return { sounds: await soundsDe(g.id) };
+  },
+  async soundGet(conn, d) {
+    const r = Number.isInteger(Number(d.id)) ? await q('SELECT guild_id, data FROM sounds WHERE id = ?').get(Number(d.id)) : null;
+    if (!r) fail('Esse som não existe mais.');
+    await needGuild(conn, r.guild_id);
+    return { data: r.data };
+  },
+  async soundAdd(conn, d) {
+    const g = await needGuild(conn, d.guildId);
+    if (conn.guest || ehEspectador(await perms(g, conn.uid))) fail('Quem só assiste não pode enviar sons.');
+    rate(conn, 'soundAdd', 6, 60000);
+    const name = String(d.name || '').trim().replace(/\s+/g, ' ').slice(0, 24);
+    if (name.length < 2) fail('Dê um nome ao som (de 2 a 24 letras).');
+    const dur = wavDuracaoMs(d.data); // o servidor mede o som de verdade: só aceita WAV que ele consegue ler
+    if (dur > SOUND_MAX_MS) fail('Esse som tem mais de 5 segundos. Corte antes de enviar.');
+    const s = settingsOf(g);
+    const meus = (await q('SELECT COUNT(*) AS n FROM sounds WHERE guild_id = ? AND by_id = ?').get(g.id, conn.uid)).n;
+    if (meus >= s.soundLimit) fail(`Você já tem ${meus} sons (o limite desta campanha é ${s.soundLimit}). Apague um ou peça ao mestre para aumentar.`);
+    if ((await q('SELECT COUNT(*) AS n FROM sounds WHERE guild_id = ?').get(g.id)).n >= SOUND_TOTAL_MAX) fail(`A biblioteca de sons da campanha está cheia (${SOUND_TOTAL_MAX}).`);
+    await q('INSERT INTO sounds (guild_id, name, dur_ms, data, by_id, ts) VALUES (?, ?, ?, ?, ?, ?)').run(g.id, name, dur, String(d.data), conn.uid, now());
+    const sounds = await soundsDe(g.id);
+    await toGuild(g.id, 'sounds', { guildId: g.id, sounds });
+    return { sounds };
+  },
+  async soundRemove(conn, d) {
+    const r = Number.isInteger(Number(d.id)) ? await q('SELECT id, guild_id, by_id FROM sounds WHERE id = ?').get(Number(d.id)) : null;
+    if (!r) fail('Esse som não existe mais.');
+    const g = await needGuild(conn, r.guild_id);
+    // quem enviou apaga o seu; o mestre (dono, mestre das mesas, co-mestre ou quem gerencia o servidor) apaga qualquer um
+    const pm = await perms(g, conn.uid);
+    if (r.by_id !== conn.uid && g.owner_id !== conn.uid && !(pm & (P.RPG_MASTER | P.CO_MASTER | P.MANAGE_GUILD))) fail('Só quem enviou o som ou o mestre pode apagá-lo.');
+    await q('DELETE FROM sounds WHERE id = ?').run(r.id);
+    const sounds = await soundsDe(g.id);
+    await toGuild(g.id, 'sounds', { guildId: g.id, sounds });
+    return { sounds };
+  },
+  // "Tocar na chamada": o servidor só avisa quem está na MESMA voz; cada app baixa o som (ou gera o pronto) e toca
+  async soundPlay(conn, d) {
+    const v = voice.get(conn.uid);
+    if (!v || v.conn !== conn) fail('Entre numa chamada para tocar sons.');
+    const g = await SQL.guild.get(v.guildId);
+    const perm = await perms(g, conn.uid);
+    if (conn.guest || ehEspectador(perm)) fail('Quem só assiste não pode tocar sons.');
+    await semCastigo(g.id, conn.uid);
+    if (settingsOf(g).soundWho === 'mestres' && g.owner_id !== conn.uid && !(perm & (P.RPG_MASTER | P.CO_MASTER | P.MANAGE_GUILD))) fail('Nesta campanha só o mestre toca sons na chamada.');
+    rate(conn, 'soundPlay', 8, 10000);
+    const id = String(d.id || '');
+    let nome;
+    if (SONS_PRONTOS.includes(id)) nome = id;
+    else {
+      const r = /^\d+$/.test(id) ? await q('SELECT name FROM sounds WHERE id = ? AND guild_id = ?').get(Number(id), g.id) : null;
+      if (!r) fail('Esse som não existe mais.');
+      nome = r.name;
+    }
+    for (const [uid, x] of voice) if (x.channelId === v.channelId) toUser(uid, 'soundPlay', { channelId: v.channelId, id, by: conn.uid, name: nome });
+    return {};
+  },
+  // ---------- música da chamada: fila compartilhada, tudo sincronizado pelo servidor (só link, título e quem pediu)
+  async musicGet(conn) {
+    const v = voice.get(conn.uid);
+    if (!v || v.conn !== conn) fail('Entre numa chamada para usar a música.');
+    return musicaPayload(v.channelId);
+  },
+  async musicAdd(conn, d) {
+    const { v, g } = await musicaQuem(conn, true);
+    rate(conn, 'musicAdd', 10, 30000);
+    const id = ytId(d.url);
+    if (!id) fail('Cole um link do YouTube (youtube.com ou youtu.be).');
+    const m0 = MUSICA.get(v.channelId);
+    if (m0 && m0.fila.length >= MUSICA_FILA_MAX) fail(`A fila está cheia (${MUSICA_FILA_MAX} músicas).`);
+    const title = await ytTitulo(id);
+    const item = { id, title, by: conn.uid };
+    const m = MUSICA.get(v.channelId) || (MUSICA.set(v.channelId, { fila: [], atual: null, tocando: false, pos: 0, at: now() }), MUSICA.get(v.channelId));
+    if (!m.atual) { m.atual = item; m.tocando = true; m.pos = 0; m.at = now(); } else m.fila.push(item);
+    await q('DELETE FROM music_recent WHERE guild_id = ? AND vid = ?').run(g.id, id);
+    await q('INSERT INTO music_recent (guild_id, vid, title, by_id, ts) VALUES (?, ?, ?, ?, ?)').run(g.id, id, title, conn.uid, now());
+    await q('DELETE FROM music_recent WHERE guild_id = ? AND id NOT IN (SELECT id FROM music_recent WHERE guild_id = ? ORDER BY ts DESC, id DESC LIMIT ?)').run(g.id, g.id, MUSICA_RECENTES_MAX);
+    musicaEnviar(v.channelId);
+    return musicaPayload(v.channelId);
+  },
+  async musicControl(conn, d) {
+    const { v } = await musicaQuem(conn, true);
+    rate(conn, 'musicControl', 20, 10000);
+    const m = MUSICA.get(v.channelId);
+    if (!m) fail('Não tem música tocando.');
+    const a = String(d.action || '');
+    if (a === 'pause') { if (m.atual && m.tocando) { m.pos = musicaPos(m); m.tocando = false; m.at = now(); } }
+    else if (a === 'play') { if (m.atual && !m.tocando) { m.tocando = true; m.at = now(); } }
+    else if (a === 'skip') musicaAvancar(m);
+    else if (a === 'stop') { m.atual = null; m.tocando = false; m.pos = 0; m.at = now(); }
+    else if (a === 'clear') m.fila = [];
+    else if (a === 'remove') { const i = Number(d.index); if (Number.isInteger(i) && i >= 0 && i < m.fila.length) m.fila.splice(i, 1); }
+    else fail('Ação de música desconhecida.');
+    musicaEnviar(v.channelId);
+    return musicaPayload(v.channelId);
+  },
+  // qualquer pessoa da chamada avisa que o vídeo acabou ou que não pôde ser tocado; o servidor só avança se for o vídeo atual
+  async musicEnded(conn, d) {
+    const { v, g } = await musicaQuem(conn, false);
+    const m = MUSICA.get(v.channelId);
+    if (!m || !m.atual || m.atual.id !== String(d.id) || !m.tocando) return {};
+    if (d.erro) {
+      const nome = m.atual.title;
+      musicaAvancar(m);
+      musicaEnviar(v.channelId, 'musicaAviso', { channelId: v.channelId, text: `"${nome}" não pode tocar fora do YouTube e foi pulada.` });
+    } else {
+      if (musicaPos(m) < 3) return {}; // fim "cedo demais": ignora
+      musicaAvancar(m);
+    }
+    musicaEnviar(v.channelId);
+    return {};
+  },
+  async musicRecent(conn, d) {
+    const g = await needGuild(conn, d.guildId);
+    return { recentes: await q('SELECT vid AS id, title, by_id AS by FROM music_recent WHERE guild_id = ? ORDER BY ts DESC, id DESC').all(g.id) };
+  },
+  async musicFavList(conn) {
+    return { favoritas: await q('SELECT vid AS id, title FROM music_fav WHERE user_id = ? ORDER BY ts DESC').all(conn.uid) };
+  },
+  async musicFav(conn, d) {
+    const id = ytId(d.id);
+    if (!id) fail('Link do YouTube inválido.');
+    if (d.on === false) await q('DELETE FROM music_fav WHERE user_id = ? AND vid = ?').run(conn.uid, id);
+    else {
+      const n = (await q('SELECT COUNT(*) AS n FROM music_fav WHERE user_id = ?').get(conn.uid)).n;
+      const ja = await q('SELECT 1 AS x FROM music_fav WHERE user_id = ? AND vid = ?').get(conn.uid, id);
+      if (!ja && n >= MUSICA_FAV_MAX) fail(`Você já tem ${MUSICA_FAV_MAX} favoritas. Tire alguma antes.`);
+      await q('DELETE FROM music_fav WHERE user_id = ? AND vid = ?').run(conn.uid, id);
+      await q('INSERT INTO music_fav (user_id, vid, title, ts) VALUES (?, ?, ?, ?)').run(conn.uid, id, String(d.title || id).replace(/\s+/g, ' ').trim().slice(0, 120), now());
+    }
+    return { favoritas: await q('SELECT vid AS id, title FROM music_fav WHERE user_id = ? ORDER BY ts DESC').all(conn.uid) };
   },
   // ---------- prévia de link: o servidor busca a página (título, descrição, imagem) e devolve a imagem pronta
   async linkPreview(conn, d) {
@@ -2283,13 +3110,16 @@ const OPS = {
     const g = await needPerm(conn, d.guildId, P.MANAGE_GUILD);
     const s = { ...settingsOf(g), ...cleanSettings(d.settings || {}) };
     await q('UPDATE guilds SET settings = ? WHERE id = ?').run(JSON.stringify(s), g.id);
+    for (const t of rpgTables.values()) if (t.gid === g.id) t.mestreEdita = s.mestreEditaFichas !== false;
     await toGuild(g.id, 'guildUpdate', { guildId: g.id, settings: s });
     return s;
   },
   async setChannelMeta(conn, d) {
     const { c, g } = await needChannel(conn, d.channelId);
     if (!((await perms(g, conn.uid)) & P.MANAGE_CHANNELS)) fail('Você não tem permissão para mexer nos canais.');
-    const category = d.category == null ? c.category : String(d.category).trim().slice(0, 40) || null;
+    let category = d.category == null ? c.category : String(d.category).trim().slice(0, 40) || null;
+    if (c.bastidores) category = CAT_BASTIDORES;
+    else if (category === CAT_BASTIDORES) category = c.category;
     const announce = d.announce == null ? c.announce : d.announce ? 1 : null;
     const media = d.media == null ? c.media : d.media ? 1 : null;
     const archived = d.archived == null ? c.archived ?? null : d.archived ? 1 : null;
@@ -2312,7 +3142,7 @@ const OPS = {
     await q('UPDATE channels SET allow_roles = ? WHERE id = ?').run(allow, c.id);
     privCache.delete(c.id);
     const fresh = await SQL.channel.get(c.id);
-    const pub = { id: fresh.id, guild_id: g.id, name: fresh.name, type: fresh.type, position: fresh.position, category: fresh.category, announce: fresh.announce, media: fresh.media, archived: fresh.archived, allow_roles: allow };
+    const pub = { id: fresh.id, guild_id: g.id, name: fresh.name, type: fresh.type, position: fresh.position, category: fresh.category, announce: fresh.announce, media: fresh.media, archived: fresh.archived, allow_roles: allow, forum: fresh.forum, slowmode: fresh.slowmode, space: fresh.space, tool_off: fresh.tool_off };
     // quem passou a ver recebe o canal; quem deixou de ver perde (e sai da voz e da mesa dele)
     for (const uid of await memberSet(g.id)) {
       const now2 = canSeeChannelSync(g, fresh, uid);
@@ -2331,16 +3161,210 @@ const OPS = {
     rate(conn, 'arrange', 20, 60000);
     const g = await needPerm(conn, d.guildId, P.MANAGE_CHANNELS);
     const cur = await SQL.channelsOf.all(g.id);
-    const items = Array.isArray(d.items) ? d.items : [];
-    const ids = items.map((x) => Number(x?.id));
-    if (ids.length !== cur.length || new Set(ids).size !== ids.length || !cur.every((c) => ids.includes(c.id))) fail('A lista de canais mudou. Abra a janela de novo.');
-    const out = items.map((x, i) => ({ id: Number(x.id), position: i + 1, category: x.category ? String(x.category).trim().slice(0, 40) || null : null }));
-    await db.batch(out.map((x) => ({ sql: 'UPDATE channels SET position = ?, category = ? WHERE id = ?', args: [x.position, x.category, x.id] })), 'write');
-    // cada um recebe só a ordem dos canais que vê
     await guildRoles(g.id);
     const byId = new Map(cur.map((c) => [c.id, c]));
-    for (const uid of await memberSet(g.id)) toUser(uid, 'channelsArranged', { guildId: g.id, items: out.filter((x) => canSeeChannelSync(g, byId.get(x.id), uid)) });
-    return { items: out };
+    // quem não vê os Bastidores manda a lista sem eles (e eles ficam no fim, sem mudar)
+    const escondidos = cur.filter((c) => c.bastidores && !canSeeChannelSync(g, c, conn.uid));
+    const preciso = cur.filter((c) => !escondidos.includes(c));
+    const items = Array.isArray(d.items) ? d.items : [];
+    const ids = items.map((x) => Number(x?.id));
+    if (ids.length !== preciso.length || new Set(ids).size !== ids.length || !preciso.every((c) => ids.includes(c.id))) fail('A lista de canais mudou. Abra a janela de novo.');
+    const out = [...items, ...escondidos].map((x, i) => {
+      const antes = byId.get(Number(x.id));
+      let category = x.category ? String(x.category).trim().slice(0, 40) || null : null;
+      if (antes.bastidores) category = CAT_BASTIDORES; else if (category === CAT_BASTIDORES) category = antes.category || null;
+      return { id: antes.id, position: i + 1, category };
+    });
+    await db.batch(out.map((x) => ({ sql: 'UPDATE channels SET position = ?, category = ? WHERE id = ?', args: [x.position, x.category, x.id] })), 'write');
+    // cada um recebe só a ordem dos canais que vê
+    // (a posição de cada um vai de 1 em diante, só com os canais que a pessoa vê; os de Bastidores não aparecem para quem não é mestre)
+    for (const uid of await memberSet(g.id)) toUser(uid, 'channelsArranged', { guildId: g.id, items: out.filter((x) => canSeeChannelSync(g, byId.get(x.id), uid)).map((x, i) => ({ ...x, position: i + 1 })) });
+    return { items: out.filter((x) => canSeeChannelSync(g, byId.get(x.id), conn.uid)) };
+  },
+  // ---------------------------------------------------------------- espaços (Bloco 3)
+  // criar ou editar um espaço: nome, descrição, cor, ícone, modo lento e quem vê
+  async saveSpace(conn, d) {
+    rate(conn, 'espaco', 40, 60000);
+    const g = await needPerm(conn, d.guildId, P.MANAGE_CHANNELS);
+    const rc = await guildRoles(g.id);
+    const lista = espacosDe(g).map((x) => ({ ...x }));
+    let e;
+    if (d.id) { e = lista.find((x) => x.id === d.id); if (!e) fail('Espaço não encontrado.'); }
+    else {
+      if (lista.length >= 20) fail('Uma campanha pode ter até 20 espaços.');
+      const n = lista.reduce((m, x) => Math.max(m, Number(String(x.id).slice(1)) || 0), 0) + 1;
+      e = { id: 'e' + n, name: '', desc: '', color: pick(), icon: 'taverna', slow: 0, roles: null, extras: {} };
+      lista.push(e);
+    }
+    const rolesAntes = JSON.stringify(e.roles || null), slowAntes = e.slow || 0;
+    Object.assign(e, limparEspaco(d, e, rc));
+    if (!e.name) fail('O espaço precisa de um nome.');
+    const meus = (await SQL.channelsOf.all(g.id)).filter((c) => c.space === e.id);
+    const mudouRoles = JSON.stringify(e.roles || null) !== rolesAntes, mudouSlow = (e.slow || 0) !== slowAntes;
+    const stmts = [];
+    if (mudouRoles) for (const c of meus) { stmts.push({ sql: 'UPDATE channels SET allow_roles = ? WHERE id = ?', args: [e.roles ? JSON.stringify(e.roles) : null, c.id] }); privCache.delete(c.id); }
+    if (mudouSlow) for (const c of meus) if (c.type === 'text' && !c.announce) stmts.push({ sql: 'UPDATE channels SET slowmode = ? WHERE id = ?', args: [e.slow || null, c.id] });
+    if (stmts.length) await db.batch(stmts, 'write');
+    await gravarEspacos(g, lista);
+    if (stmts.length) await espacosEnviar(g);
+    return { space: e };
+  },
+  // arquivar o espaço: some da lateral, mas nada é apagado (canais, mensagens e mesa continuam); restaurar traz de volta
+  async archiveSpace(conn, d) {
+    rate(conn, 'espaco', 40, 60000);
+    const g = await needPerm(conn, d.guildId, P.MANAGE_CHANNELS);
+    const lista = espacosDe(g).map((x) => ({ ...x }));
+    const e = lista.find((x) => x.id === d.id); if (!e) fail('Espaço não encontrado.');
+    if (d.on === false) delete e.archived; else e.archived = true;
+    await gravarEspacos(g, lista);
+    return { space: e };
+  },
+  // apagar o espaço: os canais continuam, só saem dele (nada de conteúdo é apagado)
+  async deleteSpace(conn, d) {
+    const g = await needPerm(conn, d.guildId, P.MANAGE_CHANNELS);
+    const lista = espacosDe(g);
+    if (!lista.some((x) => x.id === d.id)) fail('Espaço não encontrado.');
+    await q('UPDATE channels SET space = NULL, tool_off = NULL WHERE guild_id = ? AND space = ?').run(g.id, d.id);
+    await gravarEspacos(g, lista.filter((x) => x.id !== d.id));
+    await espacosEnviar(g);
+    return {};
+  },
+  // adicionar uma ferramenta (aba): chat, chamada, sessão de RPG e páginas criam um canal; agenda e fichas não precisam
+  async addSpaceTool(conn, d) {
+    rate(conn, 'espaco', 40, 60000);
+    const g = await needPerm(conn, d.guildId, P.MANAGE_CHANNELS);
+    const lista = espacosDe(g).map((x) => ({ ...x }));
+    const e = lista.find((x) => x.id === d.spaceId); if (!e) fail('Espaço não encontrado.');
+    const tool = String(d.tool || '');
+    if (ESP_EXTRAS.includes(tool)) {
+      if (e.extras && e.extras[tool] !== undefined) fail('Esta ferramenta já está neste espaço.');
+      if (lista.some((x) => x.id !== e.id && x.extras && x.extras[tool] !== undefined)) fail('Esta ferramenta já está em outro espaço. Cada campanha tem uma só.');
+      e.extras = { ...(e.extras || {}), [tool]: true };
+      await gravarEspacos(g, lista);
+      return { extra: tool };
+    }
+    const tipos = { chat: 'text', chamada: 'voice', sessao: 'rpg', paginas: 'text' };
+    if (!tipos[tool]) fail('Ferramenta desconhecida.');
+    if (tool === 'sessao' && (await SQL.channelsOf.all(g.id)).some((c) => c.type === 'rpg')) fail('Esta campanha já tem uma mesa de RPG. Traga a mesa para este espaço na aba Ferramentas.');
+    const padrao = { chat: 'chat', chamada: 'Chamada', sessao: 'Mesa', paginas: 'páginas' }[tool];
+    return OPS.createChannel(conn, { guildId: g.id, name: String(d.name || '').trim() || padrao, type: tipos[tool], forum: tool === 'paginas', space: e.id });
+  },
+  // ligar ou desligar uma ferramenta: a aba some, o conteúdo fica guardado. Desligar a chamada tira quem está nela.
+  async setSpaceTool(conn, d) {
+    const g = await needPerm(conn, d.guildId, P.MANAGE_CHANNELS);
+    const on = !!d.on;
+    if (d.extra) {
+      const lista = espacosDe(g).map((x) => ({ ...x }));
+      const e = lista.find((x) => x.id === d.spaceId); if (!e || !e.extras || e.extras[d.extra] === undefined) fail('Ferramenta não encontrada.');
+      e.extras[d.extra] = on;
+      await gravarEspacos(g, lista);
+      return {};
+    }
+    const c = await SQL.channel.get(Number(d.channelId));
+    if (!c || c.guild_id !== g.id || c.bastidores || !c.space) fail('Esse canal não está em um espaço.');
+    await q('UPDATE channels SET tool_off = ? WHERE id = ?').run(on ? null : 1, c.id);
+    if (!on) for (const [uid, v] of [...voice]) if (v.channelId === c.id) await kickFromVoice(uid);
+    await espacosEnviar(g);
+    return {};
+  },
+  // trazer um canal que estava solto para um espaço (ou tirar de lá com spaceId vazio)
+  async moveToSpace(conn, d) {
+    const g = await needPerm(conn, d.guildId, P.MANAGE_CHANNELS);
+    const c = await SQL.channel.get(Number(d.channelId));
+    if (!c || c.guild_id !== g.id || c.bastidores) fail('Canal não encontrado.');
+    if (!d.spaceId) await q('UPDATE channels SET space = NULL, tool_off = NULL WHERE id = ?').run(c.id);
+    else {
+      const e = espacosDe(g).find((x) => x.id === d.spaceId); if (!e) fail('Espaço não encontrado.');
+      await colocarNoEspaco(g, c, e);
+    }
+    await espacosEnviar(g);
+    return {};
+  },
+  // ordem dos espaços (subir ou descer uma posição); quem gerencia canais. Vale para todos na hora.
+  async moveSpace(conn, d) {
+    rate(conn, 'espaco', 40, 60000);
+    const g = await needPerm(conn, d.guildId, P.MANAGE_CHANNELS);
+    const lista = espacosDe(g).map((x) => ({ ...x }));
+    const i = lista.findIndex((x) => x.id === d.id); if (i < 0) fail('Espaço não encontrado.');
+    const passo = Number(d.dir) < 0 ? -1 : 1;
+    let j = i + passo;
+    while (lista[j] && lista[j].archived) j += passo; // pula os arquivados, que ninguém vê
+    if (j < 0 || j >= lista.length) return {};
+    [lista[i], lista[j]] = [lista[j], lista[i]];
+    await gravarEspacos(g, lista);
+    await espacosEnviar(g);
+    return {};
+  },
+  // ordem de um canal dentro do seu espaço (ou entre os canais soltos, sem espaço): sobe ou desce uma posição
+  async moveChannelInSpace(conn, d) {
+    rate(conn, 'espaco', 40, 60000);
+    const g = await needPerm(conn, d.guildId, P.MANAGE_CHANNELS);
+    const todos = (await SQL.channelsOf.all(g.id)).filter((c) => !c.bastidores);
+    const me = todos.find((c) => c.id === Number(d.channelId));
+    if (!me) fail('Canal não encontrado.');
+    if (me.archived) return {};
+    const { chave, vivos } = grupoDaLateral(g, todos);
+    const grupo = vivos.filter((c) => chave(c) === chave(me));
+    const i = grupo.findIndex((c) => c.id === me.id);
+    const j = i + (Number(d.dir) < 0 ? -1 : 1);
+    if (j < 0 || j >= grupo.length) return {};
+    // troca de lugar dentro do grupo e reaproveita as mesmas posições, então os outros canais não mudam
+    const nova = grupo.slice();
+    [nova[i], nova[j]] = [nova[j], nova[i]];
+    const posicoes = grupo.map((c) => c.position).sort((a, b) => a - b);
+    await db.batch(nova.map((c, k) => ({ sql: 'UPDATE channels SET position = ? WHERE id = ?', args: [posicoes[k], c.id] })), 'write');
+    await espacosEnviar(g);
+    return {};
+  },
+  // arrastar um canal: põe na posição exata (antes de beforeId, ou no fim do grupo) e, se pedido, em outro espaço (spaceId; vazio = solto) ou categoria (campanha sem espaços)
+  async placeChannel(conn, d) {
+    rate(conn, 'espaco', 60, 60000);
+    const g = await needPerm(conn, d.guildId, P.MANAGE_CHANNELS);
+    const completo = await SQL.channelsOf.all(g.id);
+    const todos = completo.filter((c) => !c.bastidores);
+    const me = todos.find((c) => c.id === Number(d.channelId));
+    if (!me) fail('Canal não encontrado.');
+    if (me.archived) fail('Canal arquivado não muda de lugar. Desarquive antes.');
+    const esps = espacosDe(g);
+    const { chave } = grupoDaLateral(g, todos);
+    let space = me.space && esps.some((e) => e.id === me.space) ? me.space : null;
+    if (d.spaceId !== undefined) {
+      space = d.spaceId ? String(d.spaceId) : null;
+      if (space && !esps.some((e) => e.id === space)) fail('Espaço não encontrado.');
+    }
+    let category = me.category || null;
+    if (d.category !== undefined) category = d.category ? String(d.category).trim().slice(0, 40) || null : null;
+    const resto = todos.filter((c) => c.id !== me.id);
+    const dest = { ...me, space, category };
+    let idx;
+    if (d.beforeId != null) {
+      idx = resto.findIndex((c) => c.id === Number(d.beforeId));
+      if (idx < 0) fail('Canal de destino não encontrado.');
+    } else {
+      let ult = -1;
+      resto.forEach((c, i) => { if (!c.archived && chave(c) === chave(dest)) ult = i; });
+      idx = ult < 0 ? resto.length : ult + 1;
+    }
+    const nova = resto.slice(); nova.splice(idx, 0, me);
+    const mudouEsp = (me.space && esps.some((e) => e.id === me.space) ? me.space : null) !== space;
+    if (mudouEsp) {
+      if (space) await colocarNoEspaco(g, me, esps.find((e) => e.id === space));
+      else await q('UPDATE channels SET space = NULL, tool_off = NULL WHERE id = ?').run(me.id);
+    }
+    const stmts = [];
+    // os Bastidores ficam depois dos outros, para nunca repetir posição
+    nova.concat(completo.filter((c) => c.bastidores)).forEach((c, k) => { if (c.position !== k + 1) stmts.push({ sql: 'UPDATE channels SET position = ? WHERE id = ?', args: [k + 1, c.id] }); });
+    if (d.category !== undefined && category !== (me.category || null)) stmts.push({ sql: 'UPDATE channels SET category = ? WHERE id = ?', args: [category, me.id] });
+    if (stmts.length) await db.batch(stmts, 'write');
+    if (stmts.length || mudouEsp) await espacosEnviar(g);
+    return {};
+  },
+  // campanha antiga: organiza os canais que já existem no modelo de RPG
+  async modeloRpg(conn, d) {
+    const g = await needPerm(conn, d.guildId, P.MANAGE_CHANNELS);
+    await aplicarModelo(g, false);
+    await espacosEnviar(g);
+    return {};
   },
   async setStatus(conn, d) {
     const status = ['online', 'away', 'dnd', 'invisible'].includes(d.status) ? d.status : null;
@@ -2357,6 +3381,17 @@ const OPS = {
   // a mesa vista de fora (para os comandos do chat): tudo que eu posso ler, sem assinar
   // rolagem do chat (/r e /rs): o servidor rola e devolve o cartão com o código dele
   async roll(conn, d) { return rollFor(conn, { line: d.line, card: true }); },
+  // dado escrito no chat ("1d20"): o servidor rola, posta o cartão (mesmas regras do "send": quem não escreve ali não rola ali)
+  // e guarda na aba Rolagens. Quem rola é sempre quem está conectado.
+  async chatRoll(conn, d) {
+    const line = String(d.line || '').trim();
+    if (!line || line.length > 200) fail('Rolagem inválida.');
+    const card = await rollFor(conn, { line, card: true });
+    if (totalDeDados(card.expr) > 100) fail('Dá para rolar no máximo 100 dados de uma vez.');
+    const msg = await OPS.send(conn, { channelId: d.channelId, whisperId: d.whisperId, threadOf: d.threadOf, replyTo: d.replyTo, content: '', roll: card });
+    await rolagemNaAba(conn, msg.id).catch((e) => console.error('aba Rolagens', e));
+    return msg;
+  },
   async testRigDice(conn, d) {
     if (process.env.CALLAPP_TEST_DICE !== '1') fail('Só nos testes.');
     if (d.v == null) RIG.delete(conn.uid); else RIG.set(conn.uid, Math.max(0, Math.round(+d.v) || 0));
@@ -2398,11 +3433,68 @@ const OPS = {
       await leaveVoice(conn.uid);
     }
     const state = await travarVoz(g, c.id, conn.uid, sanitizeState(d.state)); // espectador / narração: entra só ouvindo
+    const mudou = await travarTransm(g, c.id, conn.uid, state); // tabuleiro ligado: transmissão só com o aceite do mestre
     voice.set(conn.uid, { conn, guildId: g.id, channelId: c.id, state });
     await toGuild(g.id, 'voice', { userId: conn.uid, guildId: g.id, channelId: c.id, state });
+    if (mudou) await transmAnunciar(g, c.id);
     LOG('voice join', conn.uid, c.id);
     const peers = [...voice.entries()].filter(([uid, v]) => v.channelId === c.id && uid !== conn.uid).map(([uid, v]) => ({ userId: uid, state: v.state }));
-    return { peers, narracao: narraPayload(c.id) };
+    return { peers, narracao: narraPayload(c.id), musica: musicaPayload(c.id), transm: transmPayload(c.id, await mestreOuCo(g, conn.uid)) };
+  },
+  // pedir para transmitir a tela (jogador): o mestre vê o aviso e aceita ou recusa
+  async transmPedir(conn, d) {
+    const { c, g } = await needChannel(conn, d.channelId);
+    const v = voice.get(conn.uid); if (!v || v.channelId !== c.id) fail('Entre na chamada da mesa primeiro.');
+    if (!(await tabuleiroLigado(c.id))) return { livre: true }; // sem tabuleiro: tudo como sempre foi
+    if (ehEspectador(await perms(g, conn.uid))) fail('Espectador não transmite a tela.');
+    const t = transmDe(c.id);
+    if (t.uid === conn.uid) return { aceito: true };
+    if (t.uid != null) fail('Já há uma transmissão.');
+    if (await mestreOuCo(g, conn.uid)) return { aceito: true }; // o mestre começa direto
+    rate(conn, 'transm', 6, 20000);
+    t.pedidos.set(conn.uid, Date.now());
+    await transmAnunciar(g, c.id);
+    return { aguardando: true };
+  },
+  async transmResponder(conn, d) {
+    const { c, g } = await needChannel(conn, d.channelId);
+    if (!(await mestreOuCo(g, conn.uid))) fail('Só o mestre aceita ou recusa.');
+    const t = transmDe(c.id), uid = Number(d.userId);
+    if (!t.pedidos.has(uid)) fail('Esse pedido não existe mais.');
+    if (d.aceitar && t.uid != null) fail('Já há uma transmissão.');
+    t.pedidos.delete(uid);
+    if (d.aceitar) {
+      Object.assign(t, { uid, ativo: false, desde: Date.now() });
+      for (const outro of [...t.pedidos.keys()]) { t.pedidos.delete(outro); toUser(outro, 'transmissaoResp', { channelId: c.id, aceito: false, ocupado: true }); }
+      setTimeout(() => { if (TRANSM.get(c.id) === t) transmAnunciar(g, c.id).catch(() => {}); }, TRANSM_PREPARO + 500);
+    }
+    toUser(uid, 'transmissaoResp', { channelId: c.id, aceito: !!d.aceitar });
+    await transmAnunciar(g, c.id);
+    return {};
+  },
+  async transmCancelar(conn, d) {
+    const { c, g } = await needChannel(conn, d.channelId);
+    const t = transmDe(c.id);
+    const tinha = t.pedidos.delete(conn.uid) || (t.uid === conn.uid && !t.ativo);
+    if (t.uid === conn.uid && !t.ativo) t.uid = null;
+    if (tinha) await transmAnunciar(g, c.id);
+    return {};
+  },
+  // o mestre para a transmissão de qualquer pessoa
+  async transmParar(conn, d) {
+    const { c, g } = await needChannel(conn, d.channelId);
+    const t = transmDe(c.id), alvo = t.uid;
+    if (alvo == null) return {};
+    if (alvo !== conn.uid && !(await mestreOuCo(g, conn.uid))) fail('Só o mestre para a transmissão de outra pessoa.');
+    t.uid = null; t.ativo = false;
+    const v = voice.get(alvo);
+    if (v && v.channelId === c.id) {
+      v.state.streams.screen = null;
+      await toGuild(g.id, 'voice', { userId: alvo, guildId: g.id, channelId: c.id, state: v.state });
+      toUser(alvo, 'transmissaoParada', { channelId: c.id });
+    }
+    await transmAnunciar(g, c.id);
+    return {};
   },
   async voiceLeave(conn) { await leaveVoice(conn.uid, conn); return {}; },
   async narracao(conn, d) {
@@ -2434,8 +3526,11 @@ const OPS = {
   async voiceState(conn, d) {
     const v = voice.get(conn.uid);
     if (!v || v.conn !== conn) return {};
-    v.state = await travarVoz(await SQL.guild.get(v.guildId), v.channelId, conn.uid, sanitizeState(d.state));
+    const g = await SQL.guild.get(v.guildId);
+    v.state = await travarVoz(g, v.channelId, conn.uid, sanitizeState(d.state));
+    const mudou = await travarTransm(g, v.channelId, conn.uid, v.state);
     await toGuild(v.guildId, 'voice', { userId: conn.uid, guildId: v.guildId, channelId: v.channelId, state: v.state });
+    if (mudou) await transmAnunciar(g, v.channelId);
     return {};
   },
   signal(conn, d) {
@@ -2461,7 +3556,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/discord/callback') {
       const msg = await discordCallback(url);
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
-      return res.end(page('CallApp', `<h1>CallApp</h1><p>${escHtml(msg)}</p>`));
+      return res.end(page('OtterQuest', `<h1>OtterQuest</h1><p>${escHtml(msg)}</p>`));
     }
     // /saude: para conferir se o servidor está de pé (e acordá-lo antes da sessão)
     if (url.pathname === '/saude') {
@@ -2470,10 +3565,10 @@ const server = http.createServer(async (req, res) => {
       const mb = (n) => Math.round(Number(n || 0) / 104857.6) / 10;
       let backupsMB = null, anexosMB = null;
       try { backupsMB = mb(await BK.totalBytes()); anexosMB = mb((await q('SELECT COALESCE(SUM(size), 0) AS s FROM files').get())?.s); } catch {}
-      return res.end(JSON.stringify({ ok: true, versao: VERSION, banco: REMOTE ? 'turso' : 'arquivo', online: userConns.size, desde: STARTED, ultimoBackup: (await lastBackupTs()) || null, backupsMB, anexosMB }));
+      return res.end(JSON.stringify({ ok: true, versao: VERSION, build: BUILD, banco: REMOTE ? 'turso' : 'arquivo', online: userConns.size, desde: STARTED, ultimoBackup: (await lastBackupTs()) || null, backupsMB, anexosMB }));
     }
     res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
-    res.end('Servidor do CallApp funcionando.\n');
+    res.end('Servidor do OtterQuest funcionando.\n');
   } catch (e) {
     console.error('http', e);
     try { res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' }); res.end('Erro no servidor.'); } catch {}
@@ -2505,6 +3600,18 @@ wss.on('connection', (ws, req) => {
       if (!set.size) {
         userConns.delete(conn.uid);
         activities.delete(conn.uid);
+        // tabuleiro: quem saiu perde o lugar escolhido (ao voltar, vai para a primeira vaga livre)
+        for (const t of rpgTables.values()) {
+          const a = t.docs.get('state/assentos'), k = String(conn.uid);
+          if (!a || !a.data || !a.data.s || a.data.s[k] === undefined) continue;
+          // sai e, se alguém esperava na Fila, ganha a vaga que abriu
+          const vaga = assentosAuto(t, conn.uid);
+          if (vaga) { rpgBroadcast(t, [vaga]); continue; }
+          const s = { ...a.data.s }; delete s[k];
+          const data = { s }, v = a.v + 1;
+          t.docs.set('state/assentos', { data, v }); t.dirty.add('state/assentos');
+          rpgBroadcast(t, [{ path: 'state/assentos', data, v }]);
+        }
         for (const g of await SQL.guildsOf.all(conn.uid)) await toGuild(g.id, 'presence', { userId: conn.uid, online: false, status: 'offline', activity: null });
       }
     }).catch((e) => console.error('close', e));
@@ -2547,6 +3654,17 @@ setInterval(() => {
   // colunas novas (apelido por servidor, descrição e ícone do servidor)
   const cols = async (t) => (await q(`PRAGMA table_info(${t})`).all()).map((r) => r.name);
   const addCol = async (t, c, def) => { if (!(await cols(t)).includes(c)) { await db.execute(`ALTER TABLE ${t} ADD COLUMN ${c} ${def}`); console.log(`Banco atualizado: ${t}.${c}`); } };
+  // caderno do jogador (Bloco 16): tabela nova, nada existente muda. Backups de campanha NÃO levam o caderno (páginas "Só eu" são só do dono).
+  await db.execute('CREATE TABLE IF NOT EXISTS notebook (id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, owner_id INTEGER NOT NULL, kind TEXT NOT NULL, title TEXT, body TEXT, vis TEXT NOT NULL DEFAULT \'eu\', state TEXT, tags TEXT, pinned INTEGER, src_name TEXT, created INTEGER NOT NULL, updated INTEGER NOT NULL)');
+  await db.execute('CREATE INDEX IF NOT EXISTS notebook_dono ON notebook(guild_id, owner_id)');
+  // soundboard (Item 4, parte B): sons da campanha ficam no banco; tabela nova, nada existente muda
+  await db.execute('CREATE TABLE IF NOT EXISTS sounds (id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, name TEXT NOT NULL, dur_ms INTEGER NOT NULL, data TEXT NOT NULL, by_id INTEGER NOT NULL, ts INTEGER NOT NULL)');
+  await db.execute('CREATE INDEX IF NOT EXISTS sounds_guild ON sounds(guild_id)');
+  // música da chamada (Item 4, parte C): só link e título; nunca o áudio
+  await db.execute('CREATE TABLE IF NOT EXISTS music_recent (id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, vid TEXT NOT NULL, title TEXT NOT NULL, by_id INTEGER NOT NULL, ts INTEGER NOT NULL)');
+  await db.execute('CREATE INDEX IF NOT EXISTS music_recent_guild ON music_recent(guild_id)');
+  await db.execute('CREATE TABLE IF NOT EXISTS music_fav (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, vid TEXT NOT NULL, title TEXT NOT NULL, ts INTEGER NOT NULL)');
+  await db.execute('CREATE INDEX IF NOT EXISTS music_fav_user ON music_fav(user_id)');
   await addCol('members', 'nick', 'TEXT');
   await addCol('guilds', 'description', 'TEXT');
   await addCol('guilds', 'icon', 'TEXT');
@@ -2559,6 +3677,8 @@ setInterval(() => {
   await addCol('messages', 'pinned', 'INTEGER');
   await addCol('messages', 'vis', 'TEXT');
   await addCol('messages', 'whisper_id', 'INTEGER');
+  await addCol('whispers', 'priv_owner', 'INTEGER'); // canal privado jogador + mestre (Bloco 7): o jogador dono do canal
+  await addCol('whispers', 'priv_name', 'TEXT'); // nome do canal privado ("🔒 Lexus · Mestre")
   await addCol('messages', 'thread_of', 'INTEGER'); // tópicos: resposta dentro do tópico de uma mensagem
   await addCol('members', 'timeout_until', 'INTEGER'); // castigo: até quando a pessoa só lê
   await db.execute('CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread_of)');
@@ -2574,6 +3694,9 @@ setInterval(() => {
   await addCol('channels', 'allow_roles', 'TEXT');
   await addCol('channels', 'forum', 'INTEGER');
   await addCol('channels', 'slowmode', 'INTEGER');
+  await addCol('channels', 'space', 'TEXT'); // espaço (grupo de abas) a que o canal pertence; a lista dos espaços fica em guilds.settings.espacos
+  await addCol('channels', 'tool_off', 'INTEGER'); // ferramenta desligada: a aba some, o conteúdo fica guardado
+  await addCol('channels', 'bastidores', 'INTEGER'); // canal da categoria Bastidores: só mestre e co-mestre veem
   await addCol('guilds', 'webhook', 'TEXT'); // webhook do Discord (segredo: só o servidor lê) // modo lento: segundos entre mensagens de cada pessoa // Diário: cada post tem título e tags; respostas no tópico
   // Etapa 0: sessões com validade, e-mail opcional, login com Discord, links de troca de senha, backups
   await addCol('sessions', 'last_used', 'INTEGER');
@@ -2585,14 +3708,36 @@ setInterval(() => {
   await addCol('users', 'totp_on', 'INTEGER');
   await addCol('users', 'totp_rec', 'TEXT'); // hashes dos códigos de recuperação (JSON)
   await db.execute('CREATE INDEX IF NOT EXISTS messages_whisper ON messages(whisper_id, id)');
+  // a voz do espaço Taverna chamava-se Taverna; agora é Chamada (só mexe nesse caso exato, uma vez)
+  try {
+    for (const row of await q('SELECT id, settings FROM guilds').all()) {
+      let esp = []; try { esp = JSON.parse(row.settings || '{}').espacos || []; } catch { /* sem espaços */ }
+      const tav = esp.find((x) => x.name === 'Taverna'); if (!tav) continue;
+      const chs = await SQL.channelsOf.all(row.id);
+      const velha = chs.find((c) => c.type === 'voice' && c.name === 'Taverna' && c.space === tav.id);
+      if (velha && !chs.some((c) => c.name.toLowerCase() === 'chamada')) await q('UPDATE channels SET name = ? WHERE id = ?').run('Chamada', velha.id);
+    }
+  } catch (e) { console.error('renomear voz da Taverna', e.message); }
   // backup antes de cada atualização: quando o servidor sobe numa versão diferente da última que rodou
   try { if (await BK.beforeUpdate(VERSION)) console.log('Backup das campanhas feito antes da atualização para a versão', VERSION); } catch (e) { console.error('backup da atualização', e.message); }
+  // campanhas antigas ganham os cargos prontos que faltam (só cria; não troca nem apaga nada, nem muda o cargo de ninguém)
+  try {
+    for (const row of await q('SELECT id, settings FROM guilds').all()) if (ehCampanha(row)) await garantirCargosProntos(row.id);
+  } catch (e) { console.error('cargos prontos', e.message); }
+  // campanhas antigas ganham o canal privado de cada jogador que ainda não tem (só cria; não apaga nem muda nada)
+  try {
+    for (const row of await q('SELECT * FROM guilds').all()) if (ehCampanha(row)) await ensurePrivados(row);
+  } catch (e) { console.error('canais privados', e.message); }
+  // campanhas antigas ganham a categoria Bastidores (só cria; não apaga nem muda nada)
+  try {
+    for (const row of await q('SELECT * FROM guilds').all()) await ensureBastidores(row);
+  } catch (e) { console.error('bastidores', e.message); }
   // backup diário (guarda 7): confere a cada hora; o servidor gratuito dorme, então confere também ao acordar
   if (process.env.CALLAPP_NO_DAILY !== '1') {
     const tick = () => BK.dailyTick().catch((e) => console.error('backup diário', e.message));
     setTimeout(tick, Number(process.env.CALLAPP_DAILY_FIRST_MS) || 60000).unref(); setInterval(tick, 3600000).unref();
   }
-  server.listen(PORT, () => console.log(`Servidor do CallApp na porta ${PORT} (banco: ${REMOTE ? 'Turso' : DB_PATH})`));
+  server.listen(PORT, () => console.log(`Servidor do OtterQuest na porta ${PORT} (banco: ${REMOTE ? 'Turso' : DB_PATH})`));
 })().catch((e) => {
   console.error('Falha ao abrir o banco de dados:', e.message);
   if (REMOTE) {
