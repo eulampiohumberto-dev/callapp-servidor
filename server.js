@@ -1367,6 +1367,8 @@ const RPG_OPS = {
     for (const w of writes) {
       const path = w.path;
       if (!validPath(path)) fail('Caminho inválido.');
+      // Bastidores: quem não entra é recusado antes de qualquer resposta (nem "não existe", nem conflito de versão)
+      if (path.startsWith('mestre/') && !rpgBastidor(t, conn)) fail('Sem permissão para alterar isso na mesa.');
       if (isImagePath(path)) {
         const row = await q('SELECT v FROM rpg_docs WHERE channel_id = ? AND path = ?').get(t.cid, path);
         rpgCheck(t, conn, path, row ? {} : null, w.data);
@@ -1382,7 +1384,11 @@ const RPG_OPS = {
         continue;
       }
       const cur = t.docs.get(path);
-      if (w.ifV != null && (cur ? cur.v : 0) !== w.ifV) return { conflict: true, path, data: cur ? cur.data : null, v: cur ? cur.v : 0 };
+      // conflito de versão só devolve o que a pessoa poderia ler (antes devolvia qualquer documento escondido)
+      if (w.ifV != null && (cur ? cur.v : 0) !== w.ifV) {
+        const le = !!cur && rpgCanRead(t, conn, path, cur.data);
+        return { conflict: true, path, data: le ? dadoParaQuem(t, conn, path, cur.data) : null, v: le ? cur.v : 0 };
+      }
       let data;
       if (w.kind === 'delete') data = null;
       else if (w.kind === 'update') { if (!cur) fail('Documento não existe.'); data = applyUpdate(cur.data, w.data || {}); }
@@ -2237,7 +2243,7 @@ const OPS = {
       const ult = await q('SELECT MAX(ts) AS t FROM messages WHERE channel_id = ? AND thread_of IS NULL AND meta LIKE ?').get(f.id, '%"Sessão"%');
       if (ult?.t && ult.t > desde) desde = ult.t + 1;
     }
-    const rows = await q('SELECT m.user_id, m.content, m.ts, m.meta, m.pinned, c.name AS canal FROM messages m JOIN channels c ON c.id = m.channel_id WHERE c.guild_id = ? AND m.ts >= ? AND m.vis IS NULL AND m.whisper_id IS NULL AND (c.forum IS NULL OR c.forum = 0) ORDER BY m.ts LIMIT 5000').all(g.id, desde);
+    const rows = await q('SELECT m.user_id, m.content, m.ts, m.meta, m.pinned, c.name AS canal FROM messages m JOIN channels c ON c.id = m.channel_id WHERE c.guild_id = ? AND m.ts >= ? AND m.vis IS NULL AND m.whisper_id IS NULL AND (c.forum IS NULL OR c.forum = 0) AND (c.bastidores IS NULL OR c.bastidores = 0) ORDER BY m.ts LIMIT 5000').all(g.id, desde);
     if (!rows.length) fail('Não achei mensagens nem rolagens desde o último resumo (ou nas últimas 12 horas).');
     const nomes = new Map(); const nome = async (uid) => { if (!nomes.has(uid)) nomes.set(uid, (await SQL.userById.get(uid))?.display || '?'); return nomes.get(uid); };
     const quem = new Map(), marcantes = [], fixadas = [], eventos = [];
